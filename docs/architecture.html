@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareBox architecture</title>
+<meta name="claude:search" content="System architecture for ShareBox, a gateway that lets an owner lend a guest a capped, time-limited AI budget through their own API keys. A large system diagram shows guest tools, the AI gateway, provider APIs, counter store, key vault, database and web app, followed by the request path, the reserve-then-settle budget mechanism, the grant lifecycle and short notes on each component.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111,#ececea);--mute:light-dark(#5a5a57,#a5a5a0);--plane:light-dark(#d8d8d4,#2c2c2a);--rule:light-dark(#cfcfca,#3a3a37);--y:#ffe600}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+h1{font-size:clamp(32px,5vw,52px);line-height:1.05;font-weight:600;margin:0 0 14px;letter-spacing:-.01em}
+h2{font-size:clamp(24px,3vw,32px);line-height:1.1;font-weight:600;margin:0 0 10px}
+h3{font-size:18px;margin:0 0 4px;font-weight:600}
+p{margin:0 0 12px;max-width:68ch}
+.lead{font-size:18px;color:var(--ink)}
+.mute{color:var(--mute)}
+.scroll{overflow-x:auto}
+nav.scroll{display:flex;gap:22px;padding-block:14px;border-block:1px solid var(--rule);margin-top:22px;white-space:nowrap}
+nav a{color:var(--ink);text-decoration:none;font-weight:500}
+nav a:hover,nav a:focus-visible{text-decoration:underline}
+figure{margin:24px 0 0}
+figure .scroll svg{min-width:880px;width:100%;height:auto;display:block}
+figcaption{color:var(--mute);margin-top:12px;max-width:80ch;font-size:15px}
+svg text{font-family:"Hanken Grotesk",system-ui,sans-serif}
+.plane{background:var(--plane)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:0;margin-top:22px;border-top:2px solid var(--ink)}
+.step{padding:14px 16px 16px 0;border-bottom:1px solid var(--rule)}
+.step b{display:block;font-size:28px;line-height:1;margin-bottom:8px;font-weight:600}
+.step.y b{background:var(--y);color:#000;display:inline-block;padding:2px 8px}
+.step p{font-size:15px;margin:0}
+.fail{margin-top:18px;display:flex;flex-wrap:wrap;gap:10px 28px;font-size:15px}
+.fail span b{font-weight:700;margin-right:6px}
+.bar{display:flex;height:56px;margin:18px 0 8px;border:2px solid var(--ink)}
+.bar div{display:flex;align-items:center;padding-inline:10px;font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden}
+.sp{background:var(--ink);color:var(--bg)}
+.rs{background:var(--y);color:#000}
+.fr{background:var(--bg)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:28px 48px;margin-top:22px}
+.ex{border-top:2px solid var(--ink);padding-top:12px}
+.ex ol{margin:0;padding-left:20px}
+.ex li{margin-bottom:6px}
+.states{display:flex;flex-wrap:wrap;align-items:center;gap:10px 8px;margin-top:20px;font-weight:600}
+.st{padding:10px 16px;border:2px solid var(--ink)}
+.st.on{background:var(--y);color:#000;border-color:#000}
+.st.end{background:var(--plane)}
+.ar{color:var(--mute);font-weight:500;font-size:14px;padding-inline:4px}
+.ends{display:flex;flex-direction:column;gap:8px}
+.ends div{display:flex;align-items:center;gap:8px}
+.parts{margin-top:18px}
+.part{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr);gap:4px 32px;padding:16px 0;border-bottom:1px solid var(--rule)}
+.part:first-child{border-top:2px solid var(--ink)}
+.part p{margin:0}
+@media(max-width:640px){.part{grid-template-columns:minmax(0,1fr)}}
+.priv{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:24px 48px;margin-top:18px}
+.priv ul{margin:0;padding-left:20px}
+.priv li{margin-bottom:4px}
+footer{font-size:14px;color:var(--mute)}
+</style>
+</head>
+<body>
+
+<header class="band" style="padding-bottom:0">
+<div class="in">
+<h1>ShareBox architecture</h1>
+<p class="lead">ShareBox lets an owner lend someone a capped, time-limited AI budget without ever revealing their API key. Every guest request goes through one gateway. The gateway checks the grant, sets aside the worst-case cost, swaps in the owner's real key, then charges what the request actually cost. Everything else — the web app, dashboards and database — exists to set up grants and show usage.</p>
+<nav class="scroll" aria-label="Sections">
+<a href="#system">System</a><a href="#request">One request</a><a href="#budget">Budget safety</a><a href="#grant">Grant lifecycle</a><a href="#parts">Parts</a><a href="#privacy">Privacy</a>
+</nav>
+</div>
+</header>
+
+<section class="band" id="system">
+<div class="in">
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 1200 620" role="img" aria-label="Guest tools send requests with a guest key to the AI gateway, which checks the grant, reserves cost in the counter store, decrypts the owner key from the vault, forwards to provider APIs, and records usage in the database. Owners and guests manage everything through the web app and App API, which share the same database.">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+</defs>
+<g fill="none" stroke="currentColor" stroke-width="2">
+<!-- left clients -->
+<rect x="20" y="50" width="230" height="110"/>
+<rect x="20" y="200" width="230" height="90"/>
+<rect x="20" y="505" width="230" height="90"/>
+<!-- providers / db planes -->
+<rect x="900" y="30" width="280" height="290" style="fill:var(--plane)"/>
+<rect x="900" y="390" width="280" height="205" style="fill:var(--plane)"/>
+<rect x="925" y="85" width="230" height="56" style="fill:var(--bg)"/>
+<rect x="925" y="155" width="230" height="56" style="fill:var(--bg)"/>
+<rect x="925" y="225" width="230" height="56" style="fill:var(--bg)"/>
+<!-- under gateway -->
+<rect x="360" y="390" width="180" height="80" style="fill:var(--plane)"/>
+<rect x="560" y="390" width="180" height="80" style="fill:var(--plane)"/>
+<rect x="360" y="505" width="380" height="90"/>
+</g>
+<!-- gateway -->
+<rect x="360" y="30" width="380" height="290" fill="#ffe600" stroke="#000" stroke-width="2"/>
+
+<!-- arrows -->
+<g stroke="currentColor" stroke-width="2" fill="none" marker-end="url(#a)">
+<line x1="250" y1="105" x2="356" y2="105"/>
+<line x1="250" y1="245" x2="356" y2="245"/>
+<line x1="740" y1="120" x2="896" y2="120"/>
+<line x1="900" y1="220" x2="744" y2="220"/>
+<line x1="250" y1="550" x2="356" y2="550"/>
+<line x1="740" y1="550" x2="896" y2="550"/>
+<line x1="650" y1="505" x2="650" y2="474"/>
+<path d="M740 290H820V440H896"/>
+</g>
+<g stroke="currentColor" stroke-width="2" fill="none" marker-end="url(#a)" marker-start="url(#a)">
+<line x1="450" y1="324" x2="450" y2="386"/>
+</g>
+<g stroke="currentColor" stroke-width="2" fill="none" marker-end="url(#a)">
+<line x1="610" y1="386" x2="610" y2="324"/>
+</g>
+
+<!-- labels -->
+<g fill="currentColor" font-size="15">
+<text x="38" y="88" font-weight="600" font-size="17">Coding tools</text>
+<text x="38" y="112">Claude Code · Codex</text>
+<text x="38" y="134">Cursor · Cline · Aider</text>
+<text x="38" y="236" font-weight="600" font-size="17">Web chat</text>
+<text x="38" y="260">guest, in the browser</text>
+<text x="38" y="541" font-weight="600" font-size="17">Browser</text>
+<text x="38" y="565">owner and guest</text>
+
+<text x="918" y="64" font-weight="600" font-size="17">Provider APIs</text>
+<text x="942" y="119">OpenAI</text>
+<text x="942" y="189">Anthropic</text>
+<text x="942" y="259">Google, others</text>
+
+<text x="918" y="424" font-weight="600" font-size="17">Database</text>
+<text x="918" y="450">users · access_requests</text>
+<text x="918" y="472">provider_keys (encrypted)</text>
+<text x="918" y="494">grants: budget · spent · reserved</text>
+<text x="918" y="516">guest_keys (hashed)</text>
+<text x="918" y="538">usage_records (no prompts)</text>
+<text x="918" y="560">model_prices</text>
+
+<text x="376" y="424" font-weight="600" font-size="17">Counter store</text>
+<text x="376" y="448">spent · reserved</text>
+<text x="376" y="466" font-size="13" class="mute">rate-limit counters</text>
+<text x="576" y="424" font-weight="600" font-size="17">Key vault</text>
+<text x="576" y="448">master key in env</text>
+<text x="576" y="466" font-size="13">encrypt / decrypt</text>
+
+<text x="378" y="541" font-weight="600" font-size="17">Web app + App API</text>
+<text x="378" y="565">sign-in · keys · grants · dashboards</text>
+<text x="378" y="585" font-size="13">never decrypts keys for display</text>
+
+<!-- arrow labels -->
+<g font-size="13">
+<text x="258" y="96">guest key</text>
+<text x="258" y="236">same path</text>
+<text x="752" y="111">owner's real key</text>
+<text x="752" y="211">stream + usage</text>
+<text x="258" y="541">session</text>
+<text x="752" y="541">reads, writes</text>
+<text x="828" y="365">grant,</text>
+<text x="828" y="381">usage row</text>
+<text x="460" y="360">reserve</text>
+<text x="460" y="376">settle</text>
+<text x="618" y="360">decrypt,</text>
+<text x="618" y="376">in memory</text>
+<text x="658" y="494">encrypt on save</text>
+</g>
+</g>
+
+<!-- gateway text (always dark on yellow) -->
+<g fill="#000" font-size="15">
+<text x="382" y="68" font-weight="700" font-size="22">AI gateway</text>
+<text x="382" y="92" font-size="13">OpenAI- and Anthropic-compatible · SSE streaming</text>
+<text x="382" y="132">1  Look up guest key by hash</text>
+<text x="382" y="160">2  Check grant: status, time, model, rate</text>
+<text x="382" y="188">3  Reserve worst-case cost, atomically</text>
+<text x="382" y="216">4  Decrypt owner key, forward request</text>
+<text x="382" y="244">5  Stream back, settle the real cost</text>
+<text x="382" y="272">6  Write usage record (numbers only)</text>
+</g>
+</svg>
+</div>
+<figcaption>The gateway, in yellow, is the only part that holds a decrypted owner key, and only in memory for the length of one request. The web app and the gateway share one database; budgets are enforced in the counter store so parallel requests can't overspend.</figcaption>
+</figure>
+</div>
+</section>
+
+<section class="band plane" id="request">
+<div class="in">
+<h2>One request, start to finish</h2>
+<p>What happens when a guest in Claude Code types a prompt. The whole check runs before any money is spent, and the final step always runs — even when a stream is cancelled or fails.</p>
+<div class="steps" id="steps"></div>
+<div class="fail" id="fail"></div>
+</div>
+</section>
+
+<section class="band" id="budget">
+<div class="in">
+<h2>Budget safety: reserve, then settle</h2>
+<p>The gateway can't know a request's cost until it finishes, so it first books the most it could cost, then corrects to the real amount. If 20 requests arrive at once, each must fit in what's left after the others' reservations — so the total can never go over.</p>
+<div class="bar" role="img" aria-label="A $5.00 grant: $3.10 spent, $0.60 reserved by requests in flight, $1.30 free">
+<div class="sp" style="width:62%">Spent $3.10</div>
+<div class="rs" style="width:12%">$0.60</div>
+<div class="fr" style="width:26%">Free $1.30</div>
+</div>
+<div class="legend"><span>Example $5.00 grant</span><span class="mute">Yellow is reserved by requests still running</span></div>
+<div class="cols">
+<div class="ex">
+<h3>A request that fits</h3>
+<ol>
+<li>Estimate: 40k input + 4k max output on its model = <b>$0.40</b>.</li>
+<li>$3.10 + $0.60 + $0.40 ≤ $5.00, so reserve $0.40.</li>
+<li>Real usage comes back at <b>$0.12</b>.</li>
+<li>Spent goes to $3.22; the $0.40 reservation is released.</li>
+</ol>
+</div>
+<div class="ex">
+<h3>A request that doesn't</h3>
+<ol>
+<li>Estimate: <b>$1.50</b>.</li>
+<li>$3.10 + $0.60 + $1.50 &gt; $5.00.</li>
+<li>Rejected with 403 before reaching the provider. Nothing is charged.</li>
+</ol>
+</div>
+<div class="ex">
+<h3>Edge cases</h3>
+<ol>
+<li>Stream cut with no usage reported: charge the estimate.</li>
+<li>Gateway crashes mid-request: the reservation carries an expiry, and a cleanup job releases it.</li>
+<li>Huge contexts on small budgets: the estimate is capped so cheap requests aren't refused.</li>
+</ol>
+</div>
+</div>
+</div>
+</section>
+
+<section class="band plane" id="grant">
+<div class="in">
+<h2>Grant lifecycle</h2>
+<p>A grant is the rule "this guest may spend up to $X on these models until time T". The gateway reads its status on every request, so a change here applies on the next call.</p>
+<div class="states">
+<span class="st">Pending</span><span class="ar">owner approves →</span>
+<span class="st on">Active</span><span class="ar">⇄</span><span class="st">Paused</span>
+<span class="ar">→</span>
+<div class="ends">
+<div><span class="st end">Expired</span><span class="ar">time ran out</span></div>
+<div><span class="st end">Exhausted</span><span class="ar">budget used up</span></div>
+<div><span class="st end">Revoked</span><span class="ar">owner ended it</span></div>
+</div>
+</div>
+<p class="mute" style="margin-top:18px">Owner actions on an active grant: pause, extend time, top up budget, revoke. Alerts fire at 80% of budget and at expiry.</p>
+</div>
+</section>
+
+<section class="band" id="parts">
+<div class="in">
+<h2>The parts, in a line each</h2>
+<div class="parts" id="partlist"></div>
+</div>
+</section>
+
+<section class="band plane" id="privacy">
+<div class="in">
+<h2>Who sees what</h2>
+<div class="priv">
+<div><h3>The owner sees</h3><ul><li>Cost, tokens and model per request</li><li>Timestamps and request count per guest</li><li>The last 4 characters of their own keys</li></ul></div>
+<div><h3>The owner never sees</h3><ul><li>Guest prompts or responses — they aren't stored</li><li>Their own full key again after saving it</li></ul></div>
+<div><h3>The guest sees</h3><ul><li>Their guest key, once, at issue</li><li>Remaining budget, time left, allowed models</li><li>Setup steps for each coding tool</li></ul></div>
+<div><h3>The guest never sees</h3><ul><li>The owner's provider key — the gateway swaps it in</li><li>Other guests' grants</li></ul></div>
+</div>
+</div>
+</section>
+
+<footer class="band"><div class="in">Built from Build_prompt.md. The tech stack is still to be chosen at Milestone 0, so the parts here are named by role, not by product.</div></footer>
+
+<script>
+{
+const steps=[
+["1","Authenticate","Read the key from Bearer or x-api-key, hash it, look it up. Unknown key: 401."],
+["2","Check grant","Active? Within its time window? Model allowed? Under rate limit?"],
+["3","Reserve","Estimate the worst-case cost and add it to reserved, if it fits the budget.",1],
+["4","Forward","Decrypt the owner key in memory, swap it in, send to the provider."],
+["5","Stream","Pass SSE chunks straight back; read the usage the provider reports at the end."],
+["6","Settle","Charge the real cost, release the reservation, write a usage row.",1]
+];
+document.getElementById('steps').innerHTML=steps.map(s=>`<div class="step${s[3]?' y':''}"><b>${s[0]}</b><h3>${s[1]}</h3><p>${s[2]}</p></div>`).join('');
+const fail=[["401","bad key"],["403","grant ended or model not allowed"],["429","rate limit, with retry-after"],["Provider error","status passed through, key details stripped"]];
+document.getElementById('fail').innerHTML=fail.map(f=>`<span><b>${f[0]}</b>${f[1]}</span>`).join('');
+const parts=[
+["AI gateway","The hot path. Speaks the OpenAI and Anthropic formats, enforces every grant rule, streams responses. It can run as its own service, and may use an open-source router underneath while keeping the budget logic its own."],
+["Web app","Sign-in, adding keys, requesting and approving access, owner and guest dashboards, web chat. Web chat calls the gateway like any other tool."],
+["App API","Accounts, provider keys, access requests, grants and usage queries. Every query checks that the caller owns what they're asking for."],
+["Database","Long-lived records: users, encrypted keys, grants, hashed guest keys, one usage row per request. No prompt or response bodies, ever."],
+["Counter store","Fast atomic counters for spent, reserved and requests per minute, so parallel requests can't race past a budget. Careful database transactions can stand in at first."],
+["Key vault","Owner keys are encrypted with a master key kept outside the database. Only the gateway decrypts, only in memory."],
+["Pricing table","Input and output price per million tokens for each model, editable by an admin. It turns token counts into dollars for estimates and settlement."],
+["Cleanup job","Releases reservations from crashed requests and flips grants to expired when their time passes."]
+];
+document.getElementById('partlist').innerHTML=parts.map(p=>`<div class="part"><h3>${p[0]}</h3><p>${p[1]}</p></div>`).join('');
+}
+</script>
+</body>
+</html>
