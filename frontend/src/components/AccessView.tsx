@@ -163,7 +163,7 @@ function GuestGrant({ g, now, onKeyIssued }: { g: Grant; now: number; onKeyIssue
           <CopyField label="Guest key" value={key.key} />
           <CopyField label="Base URL for Claude Code (ANTHROPIC_BASE_URL)" value={key.anthropic_base_url} />
           <CopyField label="Base URL for OpenAI-compatible tools" value={key.openai_base_url} />
-          <p className="hint">Full setup steps for each tool are coming soon. Requests will work once the gateway is live.</p>
+          <p className="hint">Set your tool&apos;s API key to this key and its base URL to one of these. Streaming arrives next, so for now tools must send non-streaming requests; full setup steps for each tool are coming soon.</p>
           <button className="ghost" onClick={() => setKey(null)}>I&apos;ve saved it</button>
         </div>
       )}

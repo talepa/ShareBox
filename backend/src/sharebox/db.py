@@ -33,6 +33,14 @@ def get_engine() -> AsyncEngine:
     return _engine or init_engine()
 
 
+def new_session() -> AsyncSession:
+    """A standalone session (use as `async with new_session() as db:`)."""
+    if _sessionmaker is None:
+        init_engine()
+    assert _sessionmaker is not None
+    return _sessionmaker()
+
+
 async def get_session() -> AsyncIterator[AsyncSession]:
     """FastAPI dependency: one session per request."""
     if _sessionmaker is None:

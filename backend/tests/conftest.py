@@ -110,6 +110,99 @@ async def run_sql(sql: str, **params) -> None:
         await db.commit()
 
 
+@pytest.fixture
+async def gw(engine):
+    """A gateway client whose upstream calls go to the in-process mock provider."""
+    import json
+
+    from sharebox import pricing
+    from sharebox.db import new_session
+    from sharebox.devtools import mock_provider
+    from sharebox.gateway.main import create_app as create_gateway
+
+    mock_provider.reset()
+    async with new_session() as db:
+        await pricing.upsert(db, pricing.parse_seed(json.loads(pricing.SEED_FILE.read_text(encoding="utf-8"))))
+    app = create_gateway(upstream_transport=httpx.ASGITransport(app=mock_provider.app))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as c:
+        c.gateway_app = app  # type: ignore[attr-defined]
+        yield c
+    await app.state.http.aclose()
+
+
+OWNER_SECRETS = {"anthropic": "sk-ant-api03-" + "o" * 40, "openai": "sk-proj-" + "o" * 40, "google": "AIza" + "o" * 40}
+
+
+async def make_grant(
+    *,
+    owner_id: str | None = None,
+    budget_usd: float = 5,
+    providers: tuple[str, ...] = ("anthropic",),
+    allowed_models: list[str] | None = None,
+    rate: int = 1000,
+    status: str = "active",
+    ends_in_seconds: int = 3600,
+) -> dict:
+    """Insert owner (unless given), guest, owner keys, an active grant and a guest key, directly.
+
+    Returns {"key": guest key, "grant_id": ..., "owner_id": ..., "secrets": owner keys}.
+    """
+    import uuid as _uuid
+    from datetime import UTC, datetime, timedelta
+
+    from sharebox.core import vault
+    from sharebox.core.guest_keys import new_guest_key
+    from sharebox.db import new_session
+    from sharebox.models import Grant, GrantProviderKey, GuestKey, ProviderKey, User
+
+    async with new_session() as db:
+        if owner_id is None:
+            owner = User(email=f"o-{_uuid.uuid4().hex[:8]}@example.com", handle=f"o-{_uuid.uuid4().hex[:8]}",
+                         name="Owner", password_hash="x")
+            db.add(owner)
+            await db.flush()
+            oid = owner.id
+        else:
+            oid = _uuid.UUID(owner_id)
+        guest = User(email=f"g-{_uuid.uuid4().hex[:8]}@example.com", handle=f"g-{_uuid.uuid4().hex[:8]}",
+                     name="Guest", password_hash="x")
+        db.add(guest)
+        await db.flush()
+        now = datetime.now(UTC)
+        g = Grant(owner_id=oid, guest_id=guest.id, budget_micro=int(budget_usd * 1_000_000), spent_micro=0,
+                  reserved_micro=0, starts_at=now - timedelta(seconds=5), ends_at=now + timedelta(seconds=ends_in_seconds),
+                  allowed_models=allowed_models or [], rate_limit_per_min=rate, status=status)
+        db.add(g)
+        await db.flush()
+        for p in providers:
+            kid = _uuid.uuid4()
+            db.add(ProviderKey(id=kid, owner_id=oid, provider=p, label=p, encrypted_key=vault.encrypt(OWNER_SECRETS[p], kid),
+                               last4=OWNER_SECRETS[p][-4:], status="active"))
+            await db.flush()
+            db.add(GrantProviderKey(grant_id=g.id, provider=p, provider_key_id=kid))
+        key, key_hash, prefix = new_guest_key()
+        db.add(GuestKey(grant_id=g.id, key_hash=key_hash, prefix=prefix))
+        await db.commit()
+        return {"key": key, "grant_id": str(g.id), "owner_id": str(oid), "secrets": OWNER_SECRETS}
+
+
+async def grant_row(grant_id: str) -> dict:
+    from sharebox.db import new_session
+
+    async with new_session() as db:
+        row = (await db.execute(text("SELECT budget_micro, spent_micro, reserved_micro FROM grants WHERE id = :g"),
+                                {"g": grant_id})).mappings().one()
+        return dict(row)
+
+
+async def usage_rows(grant_id: str) -> list[dict]:
+    from sharebox.db import new_session
+
+    async with new_session() as db:
+        rows = await db.execute(text("SELECT * FROM usage_records WHERE grant_id = :g ORDER BY created_at"), {"g": grant_id})
+        return [dict(r) for r in rows.mappings()]
+
+
 async def signup(client: httpx.AsyncClient, email: str = "aman@example.com", name: str = "Aman"):
     r = await client.post(
         "/api/auth/signup", json={"email": email, "name": name, "password": "correct horse battery"}

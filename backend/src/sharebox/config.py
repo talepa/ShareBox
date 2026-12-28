@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     gateway_public_url: str = "http://localhost:8001"
     invite_ttl_hours: int = 168
 
+    # Gateway
+    gateway_upstream_timeout_seconds: float = 600.0
+    # Output cap used when a request doesn't set one (it is added to the forwarded request,
+    # so the worst case is always bounded).
+    gateway_default_max_output: int = 4096
+    # When the worst case doesn't fit the remaining budget, the output cap is lowered to fit,
+    # but never below this; below it the request is refused.
+    gateway_min_output: int = 512
+    gateway_max_body_bytes: int = 32 * 1024 * 1024
+
 
 @lru_cache
 def get_settings() -> Settings:

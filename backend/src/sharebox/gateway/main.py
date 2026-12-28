@@ -1,0 +1,428 @@
+"""The ShareBox gateway: OpenAI- and Anthropic-compatible endpoints over the owner's keys.
+
+Run: python -m uvicorn sharebox.gateway.main:app --port 8001
+
+Every request: authenticate the guest key -> check the grant (read fresh, no cache) -> check the
+model and provider -> rate limit -> reserve the worst-case cost -> forward with the owner's key
+-> charge the real cost and release the rest -> write a usage record (numbers only).
+
+Nothing here logs or stores request/response bodies, owner keys or guest keys.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import select
+
+from sharebox.config import get_settings
+from sharebox.core import vault
+from sharebox.core.guest_keys import GUEST_KEY_PREFIX
+from sharebox.core.security import hash_token
+from sharebox.db import get_engine, new_session
+from sharebox.gateway import budget, estimate
+from sharebox.gateway import usage as usage_mod
+from sharebox.gateway.errors import (
+    ANTHROPIC,
+    OPENAI,
+    GatewayError,
+    error_response,
+    sanitize_provider_error,
+)
+from sharebox.grants import effective_status, reload
+from sharebox.models import Grant, GuestKey, ProviderKey
+from sharebox.pricing import MICRO, Price, cost_micro, find_price, model_matches, priced_models, worst_case_micro
+
+log = logging.getLogger("sharebox.gateway")
+
+PROVIDER_NAMES = {"openai": "OpenAI", "anthropic": "Anthropic", "google": "Google"}
+CLEANUP_EVERY_SECONDS = 30
+
+_ENDED = {
+    "paused": "Access is paused by the owner.",
+    "revoked": "Access ended: the owner revoked it.",
+    "expired": "Access ended: the time is up.",
+    "exhausted": "Access ended: the budget is used up.",
+    "pending": "This grant hasn't started yet.",
+}
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    name: str
+    fmt: str
+    providers: tuple[str, ...]
+
+
+MESSAGES = Endpoint("messages", ANTHROPIC, ("anthropic",))
+COUNT_TOKENS = Endpoint("count_tokens", ANTHROPIC, ("anthropic",))
+CHAT = Endpoint("chat", OPENAI, ("openai", "anthropic", "google"))
+RESPONSES = Endpoint("responses", OPENAI, ("openai",))
+
+
+def _kind(ep: Endpoint, provider: str) -> str:
+    return f"chat:{provider}" if ep is CHAT else ep.name
+
+
+def _upstream(kind: str, secret: str, request: Request) -> tuple[str, dict[str, str]]:
+    s = get_settings()
+    json_ct = {"content-type": "application/json"}
+    if kind in ("messages", "count_tokens"):
+        headers = {
+            **json_ct,
+            "x-api-key": secret,
+            "anthropic-version": request.headers.get("anthropic-version", "2023-06-01"),
+        }
+        if beta := request.headers.get("anthropic-beta"):
+            headers["anthropic-beta"] = beta
+        path = "/v1/messages" if kind == "messages" else "/v1/messages/count_tokens"
+        return f"{s.anthropic_base_url}{path}", headers
+    bearer = {**json_ct, "authorization": f"Bearer {secret}"}
+    if kind == "chat:openai":
+        return f"{s.openai_base_url}/v1/chat/completions", bearer
+    if kind == "responses":
+        return f"{s.openai_base_url}/v1/responses", bearer
+    if kind == "chat:anthropic":
+        return f"{s.anthropic_base_url}/v1/chat/completions", {**bearer, "x-api-key": secret}
+    if kind == "chat:google":
+        return f"{s.google_base_url}/v1beta/openai/chat/completions", bearer
+    raise ValueError(kind)
+
+
+def _guest_key(request: Request) -> str | None:
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return request.headers.get("x-api-key")
+
+
+async def _load_grant(db, key: str | None) -> tuple[Grant, GuestKey]:
+    if not key or not key.startswith(GUEST_KEY_PREFIX):
+        raise GatewayError(401, "Invalid ShareBox key. Use the sk-share-… key from your ShareBox access page.", "invalid_api_key")
+    gk = (
+        await db.execute(select(GuestKey).where(GuestKey.key_hash == hash_token(key), GuestKey.revoked_at.is_(None)))
+    ).scalar_one_or_none()
+    if gk is None:
+        raise GatewayError(401, "Invalid ShareBox key. It may have been replaced or revoked.", "invalid_api_key")
+    return await reload(db, gk.grant_id), gk
+
+
+def _check_active(g: Grant) -> None:
+    st = effective_status(g)
+    if st != "active":
+        raise GatewayError(403, _ENDED.get(st, "Access is not active."), f"grant_{st}")
+
+
+def _check_model_allowed(g: Grant, model: str) -> None:
+    allowed = list(g.allowed_models or [])
+    if allowed and not any(model_matches(p, model) for p in allowed):
+        raise GatewayError(
+            403, f"Model '{model}' isn't allowed on this grant. Allowed: {', '.join(allowed)}.", "model_not_allowed"
+        )
+
+
+def _owner_key(g: Grant, provider: str) -> ProviderKey:
+    link = next((link for link in g.key_links if link.provider == provider), None)
+    name = PROVIDER_NAMES[provider]
+    if link is None:
+        raise GatewayError(403, f"This grant doesn't include {name} models.", "provider_not_allowed")
+    pk = link.provider_key
+    if pk.status != "active" or not pk.encrypted_key:
+        raise GatewayError(403, f"The owner removed the {name} key for this grant.", "provider_key_removed")
+    return pk
+
+
+async def _resolve(db, g: Grant, ep: Endpoint, model: str) -> tuple[Price, ProviderKey]:
+    _check_model_allowed(g, model)
+    price = await find_price(db, model, list(ep.providers))
+    if price is None:
+        raise GatewayError(
+            400,
+            f"ShareBox has no price for model '{model}', so it can't keep it within budget. "
+            "Pick another model or ask the owner to add a price.",
+            "model_not_priced",
+        )
+    return price, _owner_key(g, price.provider)
+
+
+def _usd(micro: int) -> str:
+    return f"${micro / MICRO:,.2f}" if micro >= 10_000 else f"${micro / MICRO:,.4f}"
+
+
+async def _parse_body(request: Request) -> dict:
+    limit = get_settings().gateway_max_body_bytes
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise GatewayError(413, "Request is too large.", "request_too_large")
+    raw = await request.body()
+    if len(raw) > limit:
+        raise GatewayError(413, "Request is too large.", "request_too_large")
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise GatewayError(400, "The request body must be JSON.", "invalid_json") from None
+    if not isinstance(body, dict):
+        raise GatewayError(400, "The request body must be a JSON object.", "invalid_json")
+    return body
+
+
+def _model_of(body: dict) -> str:
+    model = body.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise GatewayError(400, "The request must name a model.", "model_required")
+    return model.strip()
+
+
+def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    settings = get_settings()
+    http = httpx.AsyncClient(
+        transport=upstream_transport,
+        timeout=httpx.Timeout(settings.gateway_upstream_timeout_seconds, connect=10.0),
+        follow_redirects=False,
+    )
+
+    async def cleanup_loop() -> None:
+        while True:
+            await asyncio.sleep(CLEANUP_EVERY_SECONDS)
+            try:
+                async with new_session() as db:
+                    n = await budget.cleanup(db)
+                if n:
+                    log.warning("released %d stale reservation(s)", n)
+            except Exception:  # keep the loop alive; the next pass retries
+                log.exception("stale-reservation cleanup failed")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        vault.check_configured()
+        get_engine()
+        task = asyncio.create_task(cleanup_loop())
+        yield
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await http.aclose()
+
+    app = FastAPI(title="ShareBox gateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.http = http
+
+    async def run_metered(request: Request, ep: Endpoint) -> Response:
+        body = await _parse_body(request)
+        key = _guest_key(request)
+        async with new_session() as db:
+            g, _ = await _load_grant(db, key)
+            _check_active(g)
+            if body.get("stream"):
+                raise GatewayError(
+                    400, "Streaming isn't available on ShareBox yet. Send the request with stream=false.",
+                    "streaming_unsupported",
+                )
+            model = _model_of(body)
+            price, pkey = await _resolve(db, g, ep, model)
+            kind = _kind(ep, price.provider)
+
+            if (wait := await budget.hit_rate_limit(db, g.id, g.rate_limit_per_min)) is not None:
+                raise GatewayError(
+                    429, f"Rate limit of {g.rate_limit_per_min} requests per minute reached. Retry in {wait} s.",
+                    "rate_limit_exceeded", {"retry-after": str(wait)},
+                )
+
+            # Worst case: estimated input + the full output cap (n answers each).
+            in_tok = estimate.input_tokens(body)
+            cap = estimate.output_cap(body, kind)
+            n = estimate.choices(body, kind)
+            requested = cap or settings.gateway_default_max_output
+            out = requested
+            remaining = g.budget_micro - g.spent_micro - g.reserved_micro
+            worst = worst_case_micro(price, input_tokens=in_tok, max_output=requested * n)
+            if worst > remaining:
+                # Lower the output cap to what the remaining budget can pay for, if that's enough to be useful.
+                in_cost = worst_case_micro(price, input_tokens=in_tok, max_output=0)
+                out_rate = price.for_input(in_tok).output_per_m
+                fit = (remaining - in_cost) * MICRO // (out_rate * n) if out_rate else requested
+                floor = max(settings.gateway_min_output, estimate.thinking_floor(body))
+                if fit < floor:
+                    raise GatewayError(
+                        403,
+                        f"Not enough budget left for this request: it could cost up to {_usd(worst)}, "
+                        f"and {_usd(max(0, remaining))} is left. Try a shorter context or ask the owner to top up.",
+                        "budget_insufficient",
+                    )
+                out = min(requested, fit)
+                worst = worst_case_micro(price, input_tokens=in_tok, max_output=out * n)
+            if cap != out:
+                estimate.set_output_cap(body, kind, out)
+
+            # Decrypt before reserving, so a vault problem never leaves money held.
+            try:
+                secret = vault.decrypt(pkey.encrypted_key, pkey.id)
+            except vault.VaultError:
+                raise GatewayError(502, "The owner's provider key can't be used right now.", "provider_key_unavailable") from None
+
+            grant_id = g.id  # plain value: a failed reserve rolls back and expires `g`
+            rid = await budget.reserve(
+                db, grant_id, worst, provider=price.provider, model=model, endpoint=ep.name,
+                ttl_seconds=settings.gateway_upstream_timeout_seconds + 120,
+            )
+            if rid is None:
+                _check_active(await reload(db, grant_id))
+                raise GatewayError(
+                    403, "Not enough budget left for this request right now (other requests are using it). "
+                    "Try again in a moment, or with a shorter context.", "budget_insufficient",
+                )
+
+        url, headers = _upstream(kind, secret, request)
+        started = time.monotonic()
+        cost, status_label, http_status, used = worst, "upstream_failed", None, None
+        try:
+            try:
+                resp = await http.post(url, content=json.dumps(body).encode(), headers=headers)
+            except httpx.ConnectError:
+                cost = 0  # never reached the provider, so nothing was billed
+                raise GatewayError(502, f"Couldn't reach {PROVIDER_NAMES[price.provider]}. Try again.", "upstream_unreachable") from None
+            except httpx.TimeoutException:
+                raise GatewayError(504, f"{PROVIDER_NAMES[price.provider]} took too long to answer.", "upstream_timeout") from None
+            except httpx.HTTPError:
+                raise GatewayError(502, f"The connection to {PROVIDER_NAMES[price.provider]} failed.", "upstream_failed") from None
+            http_status = resp.status_code
+
+            if resp.is_success:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                used = usage_mod.parse(kind, data)
+                cost = cost_micro(
+                    price, input_uncached=used.input_uncached, cache_read=used.cache_read,
+                    cache_write=used.cache_write, output=used.output,
+                ) if used else worst
+                if cost > worst:
+                    log.warning("request cost above its reservation grant=%s model=%s", grant_id, model)
+                status_label = "ok"
+                out_headers = {"cache-control": "no-store"}
+                if cap != out:
+                    out_headers["x-sharebox-output-cap"] = str(out)
+                return Response(resp.content, status_code=resp.status_code, media_type="application/json", headers=out_headers)
+
+            # Provider said no. Providers don't bill failed requests.
+            cost, status_label = 0, "provider_error"
+            message = sanitize_provider_error(resp.content, secret)
+            name = PROVIDER_NAMES[price.provider]
+            if resp.status_code in (401, 403):
+                raise GatewayError(502, f"{name} rejected the owner's API key. Ask the owner to check it.", "provider_auth_failed")
+            extra = {"retry-after": resp.headers["retry-after"]} if "retry-after" in resp.headers else {}
+            status = resp.status_code if 400 <= resp.status_code < 600 else 502
+            raise GatewayError(status, f"{name}: {message}", "provider_error", extra)
+        finally:
+            record = {
+                "grant_id": grant_id, "provider": price.provider, "model": model, "endpoint": ep.name,
+                "input_tokens": used.input_total if used else 0, "output_tokens": used.output if used else 0,
+                "cache_read_tokens": used.cache_read if used else 0, "cache_write_tokens": used.cache_write if used else 0,
+                "estimate_micro": worst, "status": status_label, "http_status": http_status,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+            await asyncio.shield(_settle(rid, cost, record))
+            log.info(
+                "request grant=%s model=%s status=%s http=%s cost_micro=%d latency_ms=%d",
+                grant_id, model, status_label, http_status, cost, record["latency_ms"],
+            )
+
+    async def _settle(rid, cost: int, record: dict) -> None:
+        async with new_session() as db:
+            await budget.settle(db, rid, cost, record)
+
+    async def count_tokens(request: Request) -> Response:
+        body = await _parse_body(request)
+        async with new_session() as db:
+            g, _ = await _load_grant(db, _guest_key(request))
+            _check_active(g)
+            model = _model_of(body)
+            _check_model_allowed(g, model)
+            pkey = _owner_key(g, "anthropic")
+            if (wait := await budget.hit_rate_limit(db, g.id, g.rate_limit_per_min)) is not None:
+                raise GatewayError(429, f"Rate limit reached. Retry in {wait} s.", "rate_limit_exceeded", {"retry-after": str(wait)})
+            try:
+                secret = vault.decrypt(pkey.encrypted_key, pkey.id)
+            except vault.VaultError:
+                raise GatewayError(502, "The owner's provider key can't be used right now.", "provider_key_unavailable") from None
+        url, headers = _upstream("count_tokens", secret, request)
+        try:
+            resp = await http.post(url, content=json.dumps(body).encode(), headers=headers)
+        except httpx.HTTPError:
+            raise GatewayError(502, "Couldn't reach Anthropic. Try again.", "upstream_failed") from None
+        if resp.is_success:
+            return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+        if resp.status_code in (401, 403):
+            raise GatewayError(502, "Anthropic rejected the owner's API key. Ask the owner to check it.", "provider_auth_failed")
+        raise GatewayError(resp.status_code, f"Anthropic: {sanitize_provider_error(resp.content, secret)}", "provider_error")
+
+    def guarded(ep: Endpoint, handler):
+        async def route(request: Request) -> Response:
+            try:
+                return await handler(request, ep) if handler is run_metered else await handler(request)
+            except GatewayError as err:
+                return error_response(ep.fmt, err)
+
+        return route
+
+    app.add_api_route("/v1/messages", guarded(MESSAGES, run_metered), methods=["POST"])
+    app.add_api_route("/v1/messages/count_tokens", guarded(COUNT_TOKENS, count_tokens), methods=["POST"])
+    app.add_api_route("/v1/chat/completions", guarded(CHAT, run_metered), methods=["POST"])
+    app.add_api_route("/v1/responses", guarded(RESPONSES, run_metered), methods=["POST"])
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> Response:
+        fmt = ANTHROPIC if ("anthropic-version" in request.headers or "x-api-key" in request.headers) else OPENAI
+        try:
+            async with new_session() as db:
+                g, _ = await _load_grant(db, _guest_key(request))
+                _check_active(g)
+                linked = [link.provider for link in g.key_links if link.provider_key.status == "active"]
+                priced = await priced_models(db, linked)
+        except GatewayError as err:
+            return error_response(fmt, err)
+        allowed = list(g.allowed_models or [])
+        if allowed:
+            ids: list[tuple[str, str]] = []
+            for pattern in allowed:
+                if pattern.endswith("*"):
+                    ids += [(p, m) for p, m in priced if model_matches(pattern, m)]
+                else:
+                    owner = next((p for p, m in priced if model_matches(m, pattern)), "sharebox")
+                    ids.append((owner, pattern))
+        else:
+            ids = priced
+        seen: set[str] = set()
+        data = []
+        for provider, model in ids:
+            if model in seen:
+                continue
+            seen.add(model)
+            data.append({
+                "id": model, "object": "model", "type": "model", "display_name": model,
+                "created": 0, "created_at": "2025-01-01T00:00:00Z", "owned_by": provider,
+            })
+        return JSONResponse({
+            "object": "list", "data": data, "has_more": False,
+            "first_id": data[0]["id"] if data else None, "last_id": data[-1]["id"] if data else None,
+        }, headers={"cache-control": "no-store"})
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.api_route("/v1/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def not_found(rest: str, request: Request) -> Response:
+        fmt = ANTHROPIC if "anthropic-version" in request.headers else OPENAI
+        return error_response(fmt, GatewayError(404, f"ShareBox doesn't support /v1/{rest}.", "not_found"))
+
+    return app
+
+
+app = create_app()

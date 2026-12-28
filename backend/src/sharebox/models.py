@@ -2,7 +2,7 @@
 
 Milestone 1: users, sessions, provider keys, audit log.
 Milestone 2: access requests, grants (+ which owner key serves each provider), guest keys.
-Later: usage_records, model_prices.
+Milestone 3: model prices, usage records, budget reservations, rate-limit counters.
 
 Money is stored as integer micro-dollars (1 USD = 1_000_000), never floats.
 """
@@ -234,3 +234,90 @@ class GuestKey(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ModelPrice(Base):
+    """Price per million tokens, in micro-dollars (so $3.00/M is 3_000_000).
+
+    cache_read / cache_write fall back to the input price when unset.
+    A row for `claude-sonnet-4-5` also prices dated versions such as `claude-sonnet-4-5-20250929`.
+    """
+
+    __tablename__ = "model_prices"
+
+    provider: Mapped[str] = mapped_column(String(20), primary_key=True)
+    model: Mapped[str] = mapped_column(String(120), primary_key=True)
+    input_per_m: Mapped[int] = mapped_column(BigInteger)
+    output_per_m: Mapped[int] = mapped_column(BigInteger)
+    cache_read_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_write_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Some models cost more once a request's input passes a size (e.g. 200k tokens).
+    long_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    long_input_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    long_output_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UsageRecord(Base):
+    """One row per gateway request: numbers only, never prompt or response content.
+
+    status: ok | provider_error | upstream_failed | stale (reservation expired, charged the estimate)
+    """
+
+    __tablename__ = "usage_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    grant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("grants.id", ondelete="CASCADE")
+    )
+    provider: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(120))
+    endpoint: Mapped[str] = mapped_column(String(40))
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)  # includes cached input
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    estimate_micro: Mapped[int] = mapped_column(BigInteger, default=0)
+    status: Mapped[str] = mapped_column(String(20))
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (Index("ix_usage_records_grant_created", "grant_id", "created_at"),)
+
+
+class Reservation(Base):
+    """Money held for one in-flight request. Settled (deleted) when the request ends;
+    the cleanup job charges and deletes any that outlive `expires_at` (crashed requests)."""
+
+    __tablename__ = "reservations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    grant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("grants.id", ondelete="CASCADE"), index=True
+    )
+    amount_micro: Mapped[int] = mapped_column(BigInteger)
+    provider: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(120))
+    endpoint: Mapped[str] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class RateCounter(Base):
+    """Requests per grant in one fixed one-minute window."""
+
+    __tablename__ = "rate_counters"
+
+    grant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("grants.id", ondelete="CASCADE"), primary_key=True
+    )
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
