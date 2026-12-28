@@ -1,0 +1,100 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #1a1a19);
+  --ink: light-dark(#111111, #ececea);
+  --mute: light-dark(#5a5a57, #a5a5a0);
+  --plane: light-dark(#ececea, #262624);
+  --rule: light-dark(#cfcfca, #3a3a37);
+  --y: #ffe600;
+  --bad: light-dark(#b3261e, #ff8a80);
+}
+
+* { box-sizing: border-box; min-width: 0; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.55 var(--font-sans), system-ui, sans-serif;
+  overflow-x: clip;
+}
+
+a { color: inherit; }
+h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.05; font-weight: 600; margin: 0 0 12px; }
+h2 { font-size: 24px; line-height: 1.15; font-weight: 600; margin: 0 0 8px; }
+p { margin: 0 0 12px; max-width: 68ch; }
+
+.wrap { max-width: 1040px; margin: 0 auto; padding: 0 max(5vw, 16px); }
+.mute { color: var(--mute); }
+
+/* top bar */
+.bar { border-bottom: 2px solid var(--ink); }
+.bar .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 64px; flex-wrap: wrap; }
+.brand { font-weight: 700; font-size: 20px; text-decoration: none; }
+.brand span { background: var(--y); color: #000; padding: 0 6px; margin-right: 2px; }
+.bar nav { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+
+/* controls */
+label { display: block; font-weight: 600; margin: 16px 0 6px; }
+input, select {
+  width: 100%;
+  font: inherit;
+  font-size: 16px;
+  padding: 10px 12px;
+  min-height: 44px;
+  border: 2px solid var(--ink);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--ink);
+}
+input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible {
+  outline: 3px solid var(--y);
+  outline-offset: 2px;
+}
+button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 10px 18px;
+  border: 2px solid var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+  cursor: pointer;
+}
+button:disabled { opacity: 0.55; cursor: progress; }
+button.ghost { background: transparent; color: var(--ink); }
+button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+button.link { background: none; border: 0; padding: 0; min-height: 0; color: inherit; text-decoration: underline; font-weight: 500; }
+
+.hint { font-size: 14px; color: var(--mute); margin-top: 6px; }
+.error { color: var(--bad); font-weight: 600; margin-top: 14px; }
+
+/* auth card */
+.auth { max-width: 440px; margin: clamp(32px, 8vw, 80px) auto; padding: 0 16px; }
+.auth form button { width: 100%; margin-top: 22px; }
+.auth .switch { margin-top: 18px; }
+
+/* keys page */
+.page { padding-block: clamp(24px, 4vw, 48px); }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); gap: 40px; align-items: start; }
+@media (max-width: 820px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+
+.notice { background: var(--y); color: #000; padding: 14px 16px; font-size: 15px; margin-top: 18px; }
+.notice b { display: block; margin-bottom: 2px; }
+
+.keys { list-style: none; margin: 18px 0 0; padding: 0; border-top: 2px solid var(--ink); }
+.keys li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--rule); }
+.keys .label { font-weight: 600; }
+.keys .meta { font-size: 14px; color: var(--mute); }
+.keys .masked { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 14px; }
+.keys .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+
+.empty { background: var(--plane); padding: 28px 20px; margin-top: 18px; }
+.add { background: var(--plane); padding: 20px; }
+.add button[type="submit"] { width: 100%; margin-top: 20px; }
+
+/* landing */
+.hero { padding-block: clamp(40px, 8vw, 96px); }
+.hero .lead { font-size: 19px; }
+.hero .cta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 24px; }
+.btn { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 18px; border: 2px solid var(--ink); font-weight: 600; text-decoration: none; }
+.btn.solid { background: var(--ink); color: var(--bg); }

@@ -1,0 +1,37 @@
+"""Settings, read from environment variables or the repo-root .env file."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=REPO_ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
+    )
+
+    database_url: str = "postgresql+asyncpg://sharebox:sharebox@localhost:5432/sharebox"
+    test_database_url: str = (
+        "postgresql+asyncpg://sharebox:sharebox@localhost:5432/sharebox_test"
+    )
+
+    # SecretStr keeps the value out of repr() and logs.
+    vault_master_key: SecretStr = Field(default=SecretStr(""))
+
+    cookie_secure: bool = False
+    session_ttl_hours: int = 336
+
+    openai_base_url: str = "https://api.openai.com"
+    anthropic_base_url: str = "https://api.anthropic.com"
+    google_base_url: str = "https://generativelanguage.googleapis.com"
+
+    provider_timeout_seconds: float = 15.0
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
