@@ -1,5 +1,7 @@
 """Sign up, sign in, sign out, current user, CSRF token."""
 
+import re
+import secrets
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
@@ -65,17 +67,27 @@ async def csrf(response: Response) -> CsrfOut:
     return CsrfOut(csrf_token=set_csrf_cookie(response))
 
 
+def make_handle(name: str) -> str:
+    """Public handle for the request-access link, e.g. "aman-k3f9a2"."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:20].strip("-") or "user"
+    return f"{slug}-{secrets.token_hex(3)}"
+
+
 @router.post("/signup", response_model=UserOut, status_code=status.HTTP_201_CREATED)
 async def signup(body: SignupIn, db: DB, response: Response) -> User:
+    email = body.email.lower()
+    if (await db.execute(select(User.id).where(User.email == email))).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists.")
     user = User(
-        email=body.email.lower(),
+        email=email,
+        handle=make_handle(body.name),
         name=body.name,
         password_hash=hash_password(body.password.get_secret_value()),
     )
     db.add(user)
     try:
         await db.flush()
-    except IntegrityError:
+    except IntegrityError:  # lost a race on the same email (or a 1-in-16M handle clash)
         await db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists.")
     await _start_session(db, response, user)

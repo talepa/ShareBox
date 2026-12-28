@@ -3,7 +3,10 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import AuthShell from "@/components/AuthShell";
 import { api, ApiError, type User } from "@/lib/api";
+import { safeReturnPath } from "@/lib/format";
+import { RETURN_KEY } from "@/lib/useMe";
 
 export default function AuthForm({ mode }: { mode: "login" | "signup" }) {
   const router = useRouter();
@@ -29,7 +32,12 @@ export default function AuthForm({ mode }: { mode: "login" | "signup" }) {
       // With cacheComponents, this page stays mounted (hidden) after navigating away,
       // so clear the password and reset the button before leaving.
       formEl.reset();
-      router.push("/keys");
+      let back: string | null = null;
+      try {
+        back = safeReturnPath(sessionStorage.getItem(RETURN_KEY));
+        sessionStorage.removeItem(RETURN_KEY);
+      } catch {}
+      router.push(back ?? "/keys");
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong.");
       (formEl.elements.namedItem("password") as HTMLInputElement).value = "";
@@ -39,9 +47,15 @@ export default function AuthForm({ mode }: { mode: "login" | "signup" }) {
   }
 
   return (
-    <main className="auth">
-      <Link href="/" className="brand"><span>Share</span>Box</Link>
-      <h1 style={{ marginTop: 28 }}>{isSignup ? "Create your account" : "Sign in"}</h1>
+    <AuthShell
+      title={isSignup ? "Lend AI credit without handing over your key" : "Welcome back"}
+      text={
+        isSignup
+          ? "One account works both ways: share your own budget, or use budget someone lends you."
+          : "Check what you've shared, approve requests, or grab the key for budget lent to you."
+      }
+    >
+      <h1>{isSignup ? "Create your account" : "Sign in"}</h1>
       <form onSubmit={onSubmit} noValidate={false}>
         {isSignup && (
           <>
@@ -73,6 +87,6 @@ export default function AuthForm({ mode }: { mode: "login" | "signup" }) {
           <>New here? <Link href="/signup">Create an account</Link></>
         )}
       </p>
-    </main>
+    </AuthShell>
   );
 }

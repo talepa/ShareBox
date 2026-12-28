@@ -85,6 +85,31 @@ async def make_client():
         await c.aclose()
 
 
+async def add_key_direct(owner_id: str, provider: str = "anthropic", label: str = "Key") -> str:
+    """Insert an (encrypted) provider key without calling the provider. Returns its id."""
+    import uuid as _uuid
+
+    from sharebox.core import vault
+    from sharebox.db import get_session
+    from sharebox.models import ProviderKey
+
+    kid = _uuid.uuid4()
+    secret = {"anthropic": "sk-ant-api03-", "openai": "sk-proj-", "google": "AIza"}[provider] + "k" * 40
+    async for db in get_session():
+        db.add(ProviderKey(id=kid, owner_id=_uuid.UUID(owner_id), provider=provider, label=label,
+                           encrypted_key=vault.encrypt(secret, kid), last4=secret[-4:], status="active"))
+        await db.commit()
+    return str(kid)
+
+
+async def run_sql(sql: str, **params) -> None:
+    from sharebox.db import get_session
+
+    async for db in get_session():
+        await db.execute(text(sql), params)
+        await db.commit()
+
+
 async def signup(client: httpx.AsyncClient, email: str = "aman@example.com", name: str = "Aman"):
     r = await client.post(
         "/api/auth/signup", json={"email": email, "name": name, "password": "correct horse battery"}

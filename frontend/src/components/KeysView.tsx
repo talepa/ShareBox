@@ -1,8 +1,8 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import AppHeader from "@/components/AppHeader";
 import { api, ApiError, type Provider, type ProviderKey, type User } from "@/lib/api";
 
 const PROVIDERS: { id: Provider; name: string; hint: string }[] = [
@@ -74,28 +74,18 @@ export default function KeysView() {
     }
   }
 
-  async function signOut() {
-    await api<void>("/auth/logout", { method: "POST" }).catch(() => undefined);
-    // This page stays mounted (hidden) after navigation; don't keep the last user's data in it.
+  // This page stays mounted (hidden) after navigation; don't keep the last user's data in it.
+  function clear() {
     setUser(null);
     setKeys(null);
     setConfirmId(null);
-    router.replace("/login");
   }
 
   const hint = PROVIDERS.find((p) => p.id === provider)!.hint;
 
   return (
     <>
-      <header className="bar">
-        <div className="wrap">
-          <Link href="/keys" className="brand"><span>Share</span>Box</Link>
-          <nav>
-            {user && <span className="mute">{user.name}</span>}
-            <button className="link" onClick={signOut}>Sign out</button>
-          </nav>
-        </div>
-      </header>
+      <AppHeader user={user} onSignOut={clear} />
 
       <main className="wrap page">
         <div className="grid">
@@ -156,7 +146,8 @@ export default function KeysView() {
               </select>
 
               <label htmlFor="label">Label</label>
-              <input id="label" name="label" required maxLength={80} placeholder="e.g. Personal key" />
+              <input id="label" name="label" required maxLength={80} placeholder="e.g. Personal key"
+                autoComplete="off" data-1p-ignore data-lpignore="true" />
 
               <label htmlFor="api_key">API key</label>
               <input
@@ -164,7 +155,11 @@ export default function KeysView() {
                 name="api_key"
                 type="password"
                 required
-                autoComplete="off"
+                // Browsers ignore "off" on password fields and autofill the saved ShareBox
+                // password here; "new-password" stops that. Also opt out of password managers.
+                autoComplete="new-password"
+                data-1p-ignore
+                data-lpignore="true"
                 spellCheck={false}
               />
               <p className="hint">{hint}</p>

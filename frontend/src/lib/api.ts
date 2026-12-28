@@ -1,6 +1,62 @@
 // Small client for the FastAPI App API (proxied at /api by next.config.ts).
 
-export type User = { id: string; email: string; name: string };
+export type User = { id: string; email: string; name: string; handle: string };
+export type Person = { id: string; name: string; handle: string };
+export type GrantStatus = "pending" | "active" | "paused" | "expired" | "exhausted" | "revoked";
+export type Grant = {
+  id: string;
+  role: "owner" | "guest";
+  label: string;
+  status: GrantStatus;
+  owner: Person;
+  guest: Person | null;
+  budget_micro: number;
+  spent_micro: number;
+  reserved_micro: number;
+  remaining_micro: number;
+  starts_at: string | null;
+  ends_at: string | null;
+  duration_seconds: number | null;
+  providers: Provider[];
+  keys: { provider: Provider; label: string; last4: string; deleted: boolean }[] | null;
+  allowed_models: string[];
+  rate_limit_per_min: number;
+  guest_key_prefix: string | null;
+  invite_expires_at: string | null;
+  created_at: string;
+};
+export type AccessRequest = {
+  id: string;
+  status: "pending" | "approved" | "declined" | "cancelled";
+  note: string;
+  guest: Person;
+  owner: Person;
+  grant_id: string | null;
+  created_at: string;
+  decided_at: string | null;
+};
+export type InvitePreview = {
+  owner: Person;
+  label: string;
+  status: GrantStatus;
+  budget_micro: number;
+  duration_seconds: number | null;
+  ends_at: string | null;
+  providers: Provider[];
+  allowed_models: string[];
+  rate_limit_per_min: number;
+  invite_expires_at: string | null;
+};
+export type GuestKey = { key: string; prefix: string; anthropic_base_url: string; openai_base_url: string };
+export type GrantTerms = {
+  budget_usd: string;
+  duration_minutes?: number;
+  ends_at?: string;
+  provider_key_ids: string[];
+  allowed_models: string[];
+  rate_limit_per_min: number;
+  label?: string;
+};
 export type Provider = "openai" | "anthropic" | "google";
 export type ProviderKey = {
   id: string;

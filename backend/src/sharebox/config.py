@@ -31,6 +31,10 @@ class Settings(BaseSettings):
 
     provider_timeout_seconds: float = 15.0
 
+    # Public URL of the gateway, shown to guests as their base URL (Milestone 3 serves it).
+    gateway_public_url: str = "http://localhost:8001"
+    invite_ttl_hours: int = 168
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from sharebox.api.routes import auth, keys
+from sharebox.api.routes import auth, grants, keys, requests
 from sharebox.core import vault
 from sharebox.core.security import CSRF_COOKIE, CSRF_HEADER, tokens_match
 from sharebox.db import get_engine
@@ -52,6 +52,8 @@ def create_app() -> FastAPI:
 
     app.include_router(auth.router)
     app.include_router(keys.router)
+    app.include_router(requests.router)
+    app.include_router(grants.router)
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
