@@ -5,10 +5,13 @@ import AppHeader from "@/components/AppHeader";
 import CopyField from "@/components/CopyField";
 import GrantSummary from "@/components/GrantSummary";
 import GrantTermsForm from "@/components/GrantTermsForm";
+import GrantWarning from "@/components/GrantWarning";
 import HowStrip from "@/components/HowStrip";
+import UsagePanel from "@/components/UsagePanel";
 import { api, ApiError, type AccessRequest, type Grant, type GrantTerms, type ProviderKey } from "@/lib/api";
-import { PROVIDER_NAMES, when } from "@/lib/format";
+import { money, PROVIDER_NAMES, when } from "@/lib/format";
 import { useMe, useNow } from "@/lib/useMe";
+import { usePoll } from "@/lib/usePoll";
 
 export default function SharingView() {
   const { user, setUser, error: meError } = useMe();
@@ -42,6 +45,23 @@ export default function SharingView() {
     setOrigin(window.location.origin);
     if (user) load();
   }, [user, load]);
+
+  // Live: spend, status and new requests refresh every 10 s while the tab is visible.
+  const refresh = useCallback(async () => {
+    try {
+      const [r, g] = await Promise.all([api<AccessRequest[]>("/requests/incoming"), api<Grant[]>("/grants/owned")]);
+      setRequests(r.filter((x) => x.status === "pending"));
+      setGrants(g);
+    } catch {}
+  }, []);
+  usePoll(refresh, 10_000, !!user);
+
+  const active = (grants ?? []).filter((g) => g.status === "active" || g.status === "paused");
+  const totals = {
+    active: active.length,
+    lent: active.reduce((s, g) => s + g.budget_micro, 0),
+    spent: (grants ?? []).reduce((s, g) => s + g.spent_micro, 0),
+  };
 
   // The invite link is shown once: forget it when the page is hidden or left.
   useEffect(() => () => setNewInvite(null), []);
@@ -89,6 +109,15 @@ export default function SharingView() {
         <p className="mute">Lend budget on your keys. Guests never see your keys, and you never see their prompts.</p>
         <HowStrip who="owner" />
         {(meError || error) && <p className="error" role="alert">{meError || error}</p>}
+
+        {grants && grants.length > 0 && (
+          <dl className="stats overview">
+            <div><dt>Active grants</dt><dd>{totals.active}</dd></div>
+            <div><dt>Lent on active grants</dt><dd>{money(totals.lent)}</dd></div>
+            <div><dt>Spent by guests, all time</dt><dd>{money(totals.spent)}</dd></div>
+            <div><dt>Waiting requests</dt><dd>{requests.length}</dd></div>
+          </dl>
+        )}
 
         {user && origin && (
           <div className="panel">
@@ -160,6 +189,7 @@ function OwnerGrant({ g, now, onChange }: { g: Grant; now: number; onChange: (g:
   const [extendMin, setExtendMin] = useState("60");
   const [topup, setTopup] = useState("5.00");
   const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [showUsage, setShowUsage] = useState(false);
   const live = g.status !== "revoked";
 
   async function act(action: string, body?: unknown) {
@@ -189,6 +219,14 @@ function OwnerGrant({ g, now, onChange }: { g: Grant; now: number; onChange: (g:
         )}
       </div>
       <GrantSummary g={g} now={now} />
+      <GrantWarning g={g} now={now} role="owner" />
+
+      {g.status !== "pending" && (
+        <button className="link usage-toggle" aria-expanded={showUsage} onClick={() => setShowUsage((v) => !v)}>
+          {showUsage ? "Hide usage" : "Show usage"}
+        </button>
+      )}
+      {showUsage && <UsagePanel grantId={g.id} live={g.status === "active"} />}
 
       {live && (
         <div className="controls">

@@ -85,8 +85,22 @@
 - **Real clients:** Claude Code (`claude -p`, isolated config, `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` = guest key) completed a streamed request
   through the gateway (to the mock provider). Raw socket checks of both formats and a mid-stream hang-up passed.
 
+### Milestone 5 — Dashboards (2026-12-29)
+- **Owner (Sharing page):** a summary row (active grants, amount lent, spent by guests, waiting requests). Grants and requests refresh every 10 s
+  while the tab is visible. Each grant has **Show usage**: totals, a per-model table and the last 50 requests (time, model, tokens, cost, status),
+  refreshing every 5 s while the grant is active. A plain warning line appears at 80% of the budget or the time. Pause, extend, top up and revoke stay on each card.
+- **Alerts:** an Alerts menu in the header with an unread count (checked every 30 s). Alerts: budget 80% and used up, time 80% and up (owner and guest),
+  and revoked (guest). They are created from the grant's current numbers when alerts are loaded, so no background job is needed; one per user, grant and kind.
+  Top-up and extend clear the matching alerts so they can fire again. Opening the menu marks them read.
+- **Guest (My access page):** live balance and time left (10 s refresh), the same warning line, **Show my usage**, and **How to connect your tool**: tabs for
+  Claude Code (macOS/Linux and PowerShell), Codex CLI (`config.toml` with `wire_api = "responses"`), Cursor (steps) and other OpenAI-compatible tools, each with
+  copy buttons and the real base URL. When a key is issued, the guide appears in the reveal box with the key filled in.
+- **API:** `GET /api/grants/{id}/usage` (owner or guest only, else 404), `GET /api/notifications`, `POST /api/notifications/read`, `GET /api/meta` (gateway URLs).
+- **Tests:** 130 backend tests passing (5 new: usage visibility and aggregates with no content, alert generation for both sides, no duplicates, mark-read,
+  re-arming on top-up and extend, revoke alert). Browser check of the owner's usage view, the guest's setup guide, the key reveal and the alerts menu.
+
 ## Next
-- Milestone 5: dashboards. Owner: keys, grants, live usage per guest, revoke, alerts at 80% and expiry. Guest: remaining budget and time, setup steps per tool.
+- Milestone 6: web chat for guests through the same gateway, with a model picker limited to allowed models.
 
 ## Known issues / notes
 - Windows Smart App Control on the dev machine blocks uv's venv launcher and new compiled wheels. Workarounds are in the README
@@ -96,7 +110,8 @@
 - Deleting a provider key that a grant uses is allowed, so an owner can kill a leaked key at once. The grant then shows the key as "(deleted)",
   and the gateway refuses that provider with 403.
 - Allowed models are free text; a picker from the price list can come with the dashboards (Milestone 5).
-- "Owner gets a notification" currently means a pending-request count on the Sharing page. Live alerts come in Milestone 5.
+- Alerts are in-app only (no email, which is out of MVP scope). New access requests show as a count on the Sharing page, not as an alert.
+- Codex CLI now accepts only `wire_api = "responses"`, which ShareBox serves for OpenAI models only, so Codex through ShareBox works with OpenAI models only.
 - **Prices need checking.** The starting price list is from memory of public pricing and has no Claude 5 / newest models yet; models without a price are refused.
 - Budget edge cases: if a provider bills more than the worst-case estimate (very unusual text, or server-side tools such as Anthropic web search,
   which are billed per use), the real cost is still charged, so `spent` can pass the budget by that amount. A warning is logged when it happens.

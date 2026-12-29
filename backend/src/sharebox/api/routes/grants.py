@@ -8,7 +8,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 
 from sharebox.api.deps import DB, CurrentUser
 from sharebox.api.schemas import (
@@ -36,7 +36,7 @@ from sharebox.grants import (
     resolve_end,
     usd_to_micro,
 )
-from sharebox.models import Grant, GuestKey, User
+from sharebox.models import Grant, GuestKey, Notification, User
 
 router = APIRouter(tags=["grants"])
 MAX_BUDGET_MICRO = 100_000 * 1_000_000
@@ -58,6 +58,11 @@ async def _load(db: DB, grant_id: uuid.UUID, user: User, *, owner_only: bool, lo
 
 async def _reload_out(db: DB, g: Grant, user: User) -> GrantOut:
     return grant_out(await reload(db, g.id), user)
+
+
+async def _rearm(db: DB, g: Grant, kinds: tuple[str, ...]) -> None:
+    """More time or money: clear those alerts so they can fire again later."""
+    await db.execute(delete(Notification).where(Notification.grant_id == g.id, Notification.kind.in_(kinds)))
 
 
 # ---- lists ---------------------------------------------------------------------------
@@ -211,6 +216,7 @@ async def extend(grant_id: uuid.UUID, body: ExtendIn, user: CurrentUser, db: DB)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Grants can last at most a year from now.")
     audit(db, user, "grant.extended", g, ends_at=g.ends_at.isoformat() if g.ends_at else None,
           duration_seconds=g.duration_seconds)
+    await _rearm(db, g, ("time_80", "time_up"))
     await db.commit()
     return await _reload_out(db, g, user)
 
@@ -225,6 +231,7 @@ async def top_up(grant_id: uuid.UUID, body: TopUpIn, user: CurrentUser, db: DB) 
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "That would take the budget over $100,000.")
     g.budget_micro += add  # row is locked, so this can't race the gateway's settle
     audit(db, user, "grant.topped_up", g, added_micro=add, budget_micro=g.budget_micro)
+    await _rearm(db, g, ("budget_80", "budget_used_up"))
     await db.commit()
     return await _reload_out(db, g, user)
 

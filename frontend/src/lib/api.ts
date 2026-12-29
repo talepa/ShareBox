@@ -67,6 +67,39 @@ export type ProviderKey = {
   created_at: string;
 };
 
+export type Meta = { gateway_url: string; openai_base_url: string };
+export type UsageRow = {
+  created_at: string;
+  provider: Provider;
+  model: string;
+  endpoint: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_micro: number;
+  status: string;
+  latency_ms: number | null;
+};
+export type Usage = {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micro: number;
+  last_request_at: string | null;
+  by_model: { model: string; requests: number; input_tokens: number; output_tokens: number; cost_micro: number }[];
+  recent: UsageRow[];
+};
+export type Alert = {
+  id: string;
+  grant_id: string;
+  kind: string;
+  role: "owner" | "guest";
+  title: string;
+  text: string;
+  created_at: string;
+  read: boolean;
+};
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);

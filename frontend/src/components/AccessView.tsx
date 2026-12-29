@@ -4,10 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 import AppHeader from "@/components/AppHeader";
 import CopyField from "@/components/CopyField";
 import GrantSummary from "@/components/GrantSummary";
+import GrantWarning from "@/components/GrantWarning";
 import HowStrip from "@/components/HowStrip";
+import SetupGuide from "@/components/SetupGuide";
+import UsagePanel from "@/components/UsagePanel";
 import { api, ApiError, type AccessRequest, type Grant, type GuestKey } from "@/lib/api";
 import { when } from "@/lib/format";
 import { useMe, useNow } from "@/lib/useMe";
+import { usePoll } from "@/lib/usePoll";
 
 export default function AccessView() {
   const { user, setUser, error: meError } = useMe();
@@ -34,6 +38,14 @@ export default function AccessView() {
   useEffect(() => {
     if (user) load();
   }, [user, load]);
+
+  // Live balance: refresh every 10 s while the tab is visible.
+  const refresh = useCallback(async () => {
+    try {
+      setGrants(await api<Grant[]>("/grants/received"));
+    } catch {}
+  }, []);
+  usePoll(refresh, 10_000, !!user);
 
   async function sendRequest(e: React.FormEvent) {
     e.preventDefault();
@@ -128,6 +140,7 @@ function GuestGrant({ g, now, onKeyIssued }: { g: Grant; now: number; onKeyIssue
   const [busy, setBusy] = useState(false);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [panel, setPanel] = useState<"none" | "setup" | "usage">("none");
   const usable = g.status === "active" || g.status === "paused";
 
   // "Shown once": drop the key from memory when this page is hidden or left
@@ -156,17 +169,32 @@ function GuestGrant({ g, now, onKeyIssued }: { g: Grant; now: number; onKeyIssue
         {g.guest_key_prefix && !key && <span className="mute small mono">Key {g.guest_key_prefix}…</span>}
       </div>
       <GrantSummary g={g} now={now} />
+      <GrantWarning g={g} now={now} role="guest" />
 
       {key && (
         <div className="reveal">
           <p><b>Your ShareBox key.</b> Copy it now: it won&apos;t be shown again.</p>
           <CopyField label="Guest key" value={key.key} />
-          <CopyField label="Base URL for Claude Code (ANTHROPIC_BASE_URL)" value={key.anthropic_base_url} />
-          <CopyField label="Base URL for OpenAI-compatible tools" value={key.openai_base_url} />
-          <p className="hint">Set your tool&apos;s API key to this key and its base URL to one of these. For Claude Code: ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN. Step-by-step setup for each tool is coming soon.</p>
+          <p className="small">Set up your tool below; the key is already filled in.</p>
+          <SetupGuide apiKey={key.key} providers={g.providers} />
           <button className="ghost" onClick={() => setKey(null)}>I&apos;ve saved it</button>
         </div>
       )}
+
+      {!key && g.status !== "pending" && (
+        <div className="row toggles">
+          {usable && (
+            <button className="link" aria-expanded={panel === "setup"} onClick={() => setPanel(panel === "setup" ? "none" : "setup")}>
+              {panel === "setup" ? "Hide setup" : "How to connect your tool"}
+            </button>
+          )}
+          <button className="link" aria-expanded={panel === "usage"} onClick={() => setPanel(panel === "usage" ? "none" : "usage")}>
+            {panel === "usage" ? "Hide usage" : "Show my usage"}
+          </button>
+        </div>
+      )}
+      {!key && panel === "setup" && <SetupGuide apiKey={null} providers={g.providers} />}
+      {!key && panel === "usage" && <UsagePanel grantId={g.id} live={g.status === "active"} />}
 
       {usable && !key && (
         <div className="controls">

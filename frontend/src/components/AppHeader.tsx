@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import Alerts from "@/components/Alerts";
 import Brand from "@/components/Brand";
 import { api, type User } from "@/lib/api";
 
@@ -31,6 +32,7 @@ export default function AppHeader({ user, onSignOut }: { user: User | null; onSi
               {n.label}
             </Link>
           ))}
+          {user && <Alerts />}
           {user && <span className="mute">{user.name}</span>}
           <button className="link" onClick={signOut}>Sign out</button>
         </nav>

@@ -311,6 +311,35 @@ class Reservation(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class Notification(Base):
+    """An alert for one user about one grant (budget 80% / used up, time 80% / up, revoked).
+
+    Created when the user next loads their alerts, from the grant's current numbers, so no
+    background job is needed. One per (user, grant, kind); extend and top-up clear the matching
+    ones so they can fire again.
+    """
+
+    __tablename__ = "notifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
+    )
+    grant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("grants.id", ondelete="CASCADE")
+    )
+    kind: Mapped[str] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("uq_notifications_user_grant_kind", "user_id", "grant_id", "kind", unique=True),
+        Index("ix_notifications_user_created", "user_id", "created_at"),
+    )
+
+
 class RateCounter(Base):
     """Requests per grant in one fixed one-minute window."""
 
