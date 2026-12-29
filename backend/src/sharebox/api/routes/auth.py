@@ -1,5 +1,6 @@
 """Sign up, sign in, sign out, current user, CSRF token."""
 
+import asyncio
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sharebox.api.deps import DB, CurrentUser
 from sharebox.api.schemas import CsrfOut, LoginIn, SignupIn, UserOut
 from sharebox.config import get_settings
+from sharebox.core import ratelimit
 from sharebox.core.security import (
     CSRF_COOKIE,
     SESSION_COOKIE,
@@ -40,6 +42,9 @@ def set_csrf_cookie(response: Response) -> str:
 
 async def _start_session(db: DB, response: Response, user: User) -> None:
     s = get_settings()
+    # Tidy up: sessions that have ended and finished rate-limit windows.
+    await db.execute(delete(Session).where(Session.expires_at < datetime.now(UTC)))
+    await ratelimit.drop_expired(db)
     token = new_token()
     db.add(
         Session(
@@ -74,7 +79,8 @@ def make_handle(name: str) -> str:
 
 
 @router.post("/signup", response_model=UserOut, status_code=status.HTTP_201_CREATED)
-async def signup(body: SignupIn, db: DB, response: Response) -> User:
+async def signup(body: SignupIn, request: Request, db: DB, response: Response) -> User:
+    await ratelimit.check(db, (ratelimit.SIGNUP_IP, ratelimit.client_ip(request)))
     email = body.email.lower()
     if (await db.execute(select(User.id).where(User.email == email))).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists.")
@@ -82,7 +88,7 @@ async def signup(body: SignupIn, db: DB, response: Response) -> User:
         email=email,
         handle=make_handle(body.name),
         name=body.name,
-        password_hash=hash_password(body.password.get_secret_value()),
+        password_hash=await asyncio.to_thread(hash_password, body.password.get_secret_value()),
     )
     db.add(user)
     try:
@@ -95,13 +101,23 @@ async def signup(body: SignupIn, db: DB, response: Response) -> User:
 
 
 @router.post("/login", response_model=UserOut)
-async def login(body: LoginIn, db: DB, response: Response) -> User:
+async def login(body: LoginIn, request: Request, db: DB, response: Response) -> User:
+    email, ip = body.email.lower(), ratelimit.client_ip(request)
+    pair = f"{ip}|{email}"
+    await ratelimit.check(
+        db, (ratelimit.LOGIN_PAIR, pair), (ratelimit.LOGIN_IP, ip), (ratelimit.LOGIN_EMAIL, email)
+    )
     user = (
-        await db.execute(select(User).where(User.email == body.email.lower()))
+        await db.execute(select(User).where(User.email == email))
     ).scalar_one_or_none()
-    if not verify_password(user.password_hash if user else None, body.password.get_secret_value()):
+    # In a thread: password hashing is slow on purpose and would hold up every other request.
+    ok = await asyncio.to_thread(
+        verify_password, user.password_hash if user else None, body.password.get_secret_value()
+    )
+    if not ok:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong email or password.")
     assert user is not None
+    await ratelimit.clear(db, ratelimit.LOGIN_PAIR, pair)
     await _start_session(db, response, user)
     return user
 

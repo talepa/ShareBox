@@ -2,18 +2,19 @@
 
 Input tokens are over-estimated on purpose (UTF-8 bytes / 2.5, while real text averages about
 4 characters per token), so the reservation is almost always above the real cost. Images get a
-fixed allowance instead of being counted by their base64 size. The output side is bounded by the
+fixed allowance instead of being counted by their base64 size, and PDFs a cautious one. The output side is bounded by the
 request's own output cap, which the gateway adds when the client didn't set one.
 """
 
 import math
-import re
 
 BYTES_PER_TOKEN = 2.5
 IMAGE_TOKENS = 2500
-DOC_BYTES_PER_TOKEN = 30  # base64 PDFs and other documents
+# A PDF's text is compressed, so its size says little; allow a token per character, up to about the
+# largest context window.
+MAX_PDF_TOKENS = 1_000_000
 _IMAGE_TYPES = {"image", "image_url", "input_image"}
-_BASE64ISH = re.compile(r"^(data:[\w/+.-]+;base64,)?[A-Za-z0-9+/=]+$")
+_FREE_FORM = {"input_schema", "parameters", "metadata"}
 _SKIP_KEYS = {"model", "stream", "stream_options"}
 
 # Which field caps output for each upstream, in order of preference.
@@ -34,34 +35,53 @@ DEFAULT_FIELD = {
 }
 
 
-def _walk(node, total: list[float]) -> None:
+def _is_pdf(node: dict) -> bool:
+    """A base64 PDF: Anthropic {"type": "base64", "media_type": "application/pdf"} or OpenAI file_data."""
+    if node.get("type") == "base64" and node.get("media_type") == "application/pdf":
+        return isinstance(node.get("data"), str)
+    data = node.get("file_data")
+    return isinstance(data, str) and data[:40].startswith("data:application/pdf")
+
+
+def _walk(node, total: list[float], *, media: bool = True) -> None:
+    """`media` is off inside free-form JSON (tool inputs and schemas), where something shaped like
+    an image is just text to the model and must be counted in full."""
     if isinstance(node, dict):
         total[0] += 4  # structure overhead per object (role markers, separators)
         kind = node.get("type")  # may be anything, e.g. a JSON-schema property named "type"
-        if isinstance(kind, str) and kind in _IMAGE_TYPES:
+        kind = kind if isinstance(kind, str) else ""
+        if media and kind in _IMAGE_TYPES:
             total[0] += IMAGE_TOKENS
             return
+        if media and _is_pdf(node):
+            total[0] += min(MAX_PDF_TOKENS, len(node.get("data") or node["file_data"]))
+            return
         for key, value in node.items():
-            if key in _SKIP_KEYS:
-                continue
             total[0] += len(key) / BYTES_PER_TOKEN
-            _walk(value, total)
+            free_form = key in _FREE_FORM or (key == "input" and kind.endswith("tool_use"))
+            _walk(value, total, media=media and not free_form)
     elif isinstance(node, list):
         for item in node:
-            _walk(item, total)
+            _walk(item, total, media=media)
     elif isinstance(node, str):
-        if len(node) >= 1000 and _BASE64ISH.match(node[:300] + node[-300:]):
-            total[0] += len(node) / DOC_BYTES_PER_TOKEN
-        else:
-            total[0] += len(node.encode("utf-8")) / BYTES_PER_TOKEN
+        total[0] += len(node.encode("utf-8", "surrogatepass")) / BYTES_PER_TOKEN
     elif node is not None:
         total[0] += 1
 
 
 def input_tokens(body: dict) -> int:
     total = [0.0]
-    _walk(body, total)
+    _walk({k: v for k, v in body.items() if k not in _SKIP_KEYS}, total)
     return math.ceil(total[0]) + 16
+
+
+def long_cache(body) -> bool:
+    """Does the request ask for the longer, dearer prompt cache (Anthropic ttl 1h, OpenAI 12h)?
+    Any ttl other than the short ones counts, so a new option is over- rather than under-reserved."""
+    if isinstance(body, dict):
+        ttl = body.get("ttl")
+        return (isinstance(ttl, str) and ttl not in ("5m", "30m")) or any(long_cache(v) for v in body.values())
+    return isinstance(body, list) and any(long_cache(v) for v in body)
 
 
 def output_cap(body: dict, kind: str) -> int | None:

@@ -256,6 +256,8 @@ class ModelPrice(Base):
     cache_read_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     cache_write_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Some models cost more once a request's input passes a size (e.g. 200k tokens).
+    # For cache entries kept longer (Anthropic 1h, OpenAI 12h)
+    cache_write_long_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     long_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
     long_input_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     long_output_per_m: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -354,3 +356,15 @@ class RateCounter(Base):
     )
     window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class AttemptCounter(Base):
+    """Attempts at a sensitive App API action in one fixed window. `key` is a hash of the action
+    and the email, IP address or user it counts for."""
+
+    __tablename__ = "attempt_counters"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from sharebox.api.deps import DB, CurrentUser
 from sharebox.api.schemas import KeyIn, KeyOut
-from sharebox.core import vault
+from sharebox.core import ratelimit, vault
 from sharebox.models import AuditLog, ProviderKey
 from sharebox.providers.validate import LiveResult, check_format, validate_live
 
@@ -33,6 +33,8 @@ async def list_keys(user: CurrentUser, db: DB) -> list[ProviderKey]:
 
 @router.post("", response_model=KeyOut, status_code=status.HTTP_201_CREATED)
 async def add_key(body: KeyIn, user: CurrentUser, db: DB) -> ProviderKey:
+    # Also stops ShareBox being used to test piles of stolen keys.
+    await ratelimit.check(db, (ratelimit.ADD_KEY, user.id))
     secret = body.api_key.get_secret_value().strip()
 
     problem = check_format(body.provider, secret)

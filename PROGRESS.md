@@ -109,22 +109,53 @@
 - Streams are sent with `Cache-Control: no-transform`; without it Next.js compression held back the whole reply.
 - Stop ends the reply on screen, but the full reply is charged (chat-format streams are read to the end for exact usage).
 
+### Milestone 7 — Hardening & deploy (2026-12-29)
+- **Rate limits** on sign-in, sign-up, adding keys, access requests, invites and guest keys. Counted in Postgres before the work they
+  guard; emails and addresses are stored only as hashes.
+- **Production checks:** with `ENVIRONMENT=production` the API and gateway refuse to start with insecure cookies, a non-HTTPS gateway or
+  provider URL, or the development database password. API docs are off.
+- **Gateway:** checks the guest key before reading the body, and caps bodies that don't declare a size.
+- **Budget gaps closed:** long-kept cache writes (Anthropic 1h, OpenAI 12h) are priced; disguised or unbroken text is counted in full; PDFs get a
+  cautious allowance; conflicting output limits become one; higher-priced tiers and provider-run tools are removed; content the gateway
+  can't measure is refused (`gateway/bounds.py`).
+- **Logs:** database errors no longer print values. Access logs are off in production because invite links carry a token.
+- **UI:** Content-Security-Policy and related headers.
+- **Prices** refreshed from the providers' pages; retired models removed (migration `5d47093e4240`).
+- **Deployment:** Docker images, `docker-compose.prod.yml` with Caddy, and `docs/DEPLOY.md`.
+- **Tests:** 166 backend tests. The production stack was run locally over HTTPS with a mock provider: streaming, 20 parallel requests, limits, log
+  check, backup and restore, and the real Codex CLI and Claude Code.
+
+### Acceptance tests
+| # | Test | Status |
+|---|---|---|
+| 1 | $1 grant, 20 parallel requests | Pass |
+| 2 | Revoke blocks the next request within 1 s | Pass |
+| 3 | Expired grant fails with budget left | Pass |
+| 4 | Disallowed model: 403 and not listed | Pass |
+| 5 | Claude Code end to end, streaming | Pass with the mock provider; real provider not tried |
+| 6 | OpenAI-compatible tool end to end, streaming | Pass with Codex CLI and the mock provider; Cursor not tried |
+| 7 | Owner keys never in responses, logs or errors | Pass |
+| 8 | Cancelled stream billed and released | Pass |
+| 9 | No access to other people's keys or grants | Pass, on every route that takes an id |
+| 10 | No prompt or response content stored | Pass |
+
 ## Next
-- Milestone 7: hardening and deploy (security checklist, rate limits on sign-in and key creation, deploy guide).
+- Deploy to a server, then make one paid check per provider and compare the cost with the provider's usage page.
 
 ## Known issues / notes
 - Windows Smart App Control on the dev machine blocks uv's venv launcher and new compiled wheels. Workarounds are in the README
   (stdlib `venv`, `asyncpg==0.30.0`, run tools as `python -m`).
-- Not yet built: rate limits on sign-in and key creation (planned for Milestone 7), email verification and password reset (not in MVP scope).
-- Signup returns 409 for an existing email, which reveals that an account exists. Acceptable for the MVP; revisit in hardening.
 - Deleting a provider key that a grant uses is allowed, so an owner can kill a leaked key at once. The grant then shows the key as "(deleted)",
   and the gateway refuses that provider with 403.
-- Allowed models are free text; a picker from the price list can come with the dashboards (Milestone 5).
 - Alerts are in-app only (no email, which is out of MVP scope). New access requests show as a count on the Sharing page, not as an alert.
 - Codex CLI now accepts only `wire_api = "responses"`, which ShareBox serves for OpenAI models only, so Codex through ShareBox works with OpenAI models only.
-- **Prices need checking.** The starting price list is from memory of public pricing and has no Claude 5 / newest models yet; models without a price are refused.
-- Budget edge cases: if a provider bills more than the worst-case estimate (very unusual text, or server-side tools such as Anthropic web search,
-  which are billed per use), the real cost is still charged, so `spent` can pass the budget by that amount. A warning is logged when it happens.
-- Not yet tried with real Codex CLI or Cursor (Codex isn't installed here; Cursor needs a public URL, Milestone 7). Their OpenAI-format streams are covered by tests and raw-socket checks.
-- Claude Code was tested against the mock provider, not a real Anthropic key. A paid check with a real key is worth doing before launch.
 - A revoke during a long stream lets that stream finish (its cost is already reserved); the next request fails.
+- No real provider has been called through ShareBox yet, and Cursor hasn't been tried (it needs a public URL).
+- **Prices go out of date.** Update the list when providers change prices. Announced rises for Gemini 3.6/3.8 Flash (2027-01-01) and Gemini 4
+  cache writes (2027-01-12) are already applied. Gemini 2.5 Flash-Lite's price came from a page summary and should be double-checked.
+- Input is estimated at 2.5 bytes per token. Unusual text (e.g. random characters) can use more, so one round of requests can end slightly over
+  budget; the real cost is charged, a warning is logged, and the grant then stops.
+- OpenAI chat requests on models with cache-write pricing are charged the write rate (1.25x) for uncached input, because it isn't confirmed that
+  the provider reports cache writes there.
+- No email verification or password reset (not in MVP scope). Sign-up says when an email already has an account.
+- The vault master key can't be rotated in place.

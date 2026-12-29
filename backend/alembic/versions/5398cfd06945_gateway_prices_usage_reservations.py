@@ -87,7 +87,10 @@ def upgrade() -> None:
         *(sa.column(c) for c in ("provider", "model", "input_per_m", "output_per_m", "cache_read_per_m",
                                  "cache_write_per_m", "long_threshold", "long_input_per_m", "long_output_per_m")),
     )
-    op.bulk_insert(prices, parse_seed(json.loads(SEED_FILE.read_text(encoding="utf-8"))))
+    # The file may have newer fields than this table has at this point; later migrations load those.
+    names = set(prices.c.keys())
+    rows = parse_seed(json.loads(SEED_FILE.read_text(encoding="utf-8")))
+    op.bulk_insert(prices, [{k: v for k, v in r.items() if k in names} for r in rows])
 
 
 def downgrade() -> None:

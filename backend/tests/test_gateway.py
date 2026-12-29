@@ -10,7 +10,7 @@ import time
 import httpx
 import pytest
 
-from conftest import OWNER_SECRETS, grant_row, make_grant, run_sql, signup, usage_rows
+from conftest import OWNER_SECRETS, PRICES, grant_row, make_grant, run_sql, signup, usage_rows
 from sharebox.devtools import mock_provider
 from sharebox.devtools.mock_provider import CALLS, MOCK
 
@@ -348,7 +348,7 @@ async def test_upstream_failures(engine, exc, status, charged):
     from sharebox.gateway.main import create_app
 
     async with new_session() as db:
-        await pricing.upsert(db, pricing.parse_seed(_json.loads(pricing.SEED_FILE.read_text(encoding="utf-8"))))
+        await pricing.upsert(db, pricing.parse_seed(_json.loads(PRICES.read_text(encoding="utf-8"))))
     app = create_app(upstream_transport=FailingTransport(exc))
     g = await make_grant()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as c:
@@ -410,3 +410,58 @@ async def test_not_found_route(gw):
 def test_mock_reset_is_clean():
     mock_provider.reset()
     assert MOCK["status"] == 200 and CALLS == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hour_long_cache_writes_are_reserved_and_charged_at_their_own_price(gw, stream):
+    g = await make_grant()
+    await run_sql("UPDATE model_prices SET cache_write_long_per_m = 6000000 WHERE model = 'claude-sonnet-4-5'")
+    MOCK["cache_write"], MOCK["cache_write_1h"] = 1000, 1000
+    body = {"model": "claude-sonnet-4-5", "max_tokens": 600, "stream": stream, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "x" * 10_000, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]}
+    assert (await gw.post("/v1/messages", json=body, headers=anth(g["key"]))).status_code == 200
+    (u,) = await usage_rows(g["grant_id"])
+    uncached = u["input_tokens"] - 1000
+    assert u["cost_micro"] == uncached * 3 + 1000 * 6 + 40 * 15
+    assert u["estimate_micro"] >= 4000 * 6 + 600 * 15  # held at the 1h price from the start
+
+
+async def test_unreported_cache_writes_are_charged_at_the_dearer_rate(gw):
+    g = await make_grant(providers=("openai",))
+    await run_sql("UPDATE model_prices SET cache_write_per_m = 2500000 WHERE model = 'gpt-4.1'")
+    r = await gw.post("/v1/chat/completions", headers={"Authorization": f"Bearer {g['key']}"},
+                      json={"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200
+    (u,) = await usage_rows(g["grant_id"])
+    assert u["cost_micro"] == -(-(u["input_tokens"] * 2_500_000 + u["output_tokens"] * 8_000_000) // 1_000_000)
+
+
+@pytest.mark.parametrize("path, extra", [
+    ("/v1/responses", {"input": "hi", "previous_response_id": "resp_1"}),
+    ("/v1/responses", {"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "file-1"}]}]}),
+    ("/v1/responses", {"input": [{"role": "user", "content": [{"type": "input_file", "file_url": "https://x.test/a.pdf"}]}]}),
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "file", "file": {"file_id": "file-1"}}]}]}),
+])
+async def test_content_that_cannot_be_measured_is_refused(gw, path, extra):
+    g = await make_grant(providers=("openai",))
+    r = await gw.post(path, json={"model": "gpt-4.1", **extra}, headers={"Authorization": f"Bearer {g['key']}"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "content_not_measurable"
+    assert CALLS == [] and (await grant_row(g["grant_id"]))["reserved_micro"] == 0
+
+
+async def test_extra_cost_options_and_hosted_tools_are_dropped(gw):
+    g = await make_grant(providers=("openai",))
+    fn = {"type": "function", "name": "f", "parameters": {"type": "object"}}
+    r = await gw.post("/v1/responses", headers={"Authorization": f"Bearer {g['key']}"}, json={
+        "model": "gpt-4.1", "input": "hi", "service_tier": "priority", "tools": [{"type": "web_search"}, fn]})
+    assert r.status_code == 200 and r.headers["x-sharebox-removed-tools"] == "1"
+    sent = CALLS[0]["body"]
+    assert "service_tier" not in sent and sent["tools"] == [fn]
+
+
+async def test_two_output_limits_become_one(gw):
+    g = await make_grant(providers=("openai",))
+    r = await gw.post("/v1/chat/completions", headers={"Authorization": f"Bearer {g['key']}"}, json={
+        "model": "gpt-4.1", "max_tokens": 600, "max_completion_tokens": 100_000, "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200
+    assert CALLS[0]["body"]["max_tokens"] == CALLS[0]["body"]["max_completion_tokens"] == 600

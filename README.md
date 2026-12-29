@@ -70,13 +70,20 @@ $env:OPENAI_BASE_URL='http://localhost:8009'; $env:ANTHROPIC_BASE_URL='http://lo
 `ANTHROPIC_AUTH_TOKEN=<guest key>`. OpenAI-compatible tools use the guest key as the API key and
 `http://localhost:8001/v1` as the base URL.
 
-**Prices** turn tokens into dollars. The migration loads a starting list
-(`backend/src/sharebox/data/model_prices.json`); check it against each provider's pricing page.
-A model with no price is refused. To change prices, edit a copy of that file and run
-`python -m sharebox.pricing load <file>`; `python -m sharebox.pricing list` shows what's loaded.
+**Prices** turn tokens into dollars. The list is `backend/src/sharebox/data/model_prices.json`, checked against
+the providers' pricing pages on 2026-12-29. A model with no price is refused. After editing it, run
+`python -m sharebox.pricing load`; `python -m sharebox.pricing list` shows what's loaded.
+
+**What the gateway won't pass on:** to keep every request within budget, it refuses content it can't measure (file
+links, files or responses stored at the provider), and removes tools the provider runs and bills itself (such as web
+search) and higher-priced options (such as priority processing).
 
 **Web chat:** guests open it from **My access**. The gateway must be running. The UI reaches it at
 `http://localhost:8001`; set `GATEWAY_ORIGIN` when building or starting the UI if it runs elsewhere.
+
+## Deploy
+
+[docs/DEPLOY.md](docs/DEPLOY.md) covers putting ShareBox on a server with HTTPS (`docker-compose.prod.yml`).
 
 ## Test
 

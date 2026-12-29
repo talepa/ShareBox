@@ -6,27 +6,35 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from sharebox.config import check_production, get_settings
 from sharebox.api.routes import auth, dashboard, grants, keys, requests
 from sharebox.core import vault
 from sharebox.core.security import CSRF_COOKIE, CSRF_HEADER, tokens_match
 from sharebox.db import get_engine
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_BODY_BYTES = 64 * 1024  # every App API body is a small form
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    check_production(get_settings())
     vault.check_configured()  # refuse to start without a valid master key
     get_engine()
     yield
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="ShareBox App API", lifespan=lifespan, docs_url="/api/docs",
-                  openapi_url="/api/openapi.json", redoc_url=None)
+    dev = get_settings().environment != "production"
+    app = FastAPI(title="ShareBox App API", lifespan=lifespan, docs_url="/api/docs" if dev else None,
+                  openapi_url="/api/openapi.json" if dev else None, redoc_url=None)
 
     @app.middleware("http")
     async def csrf_and_headers(request: Request, call_next):
+        # Bodies must declare a small size; browsers always send Content-Length for these.
+        length = request.headers.get("content-length", "0")
+        if "transfer-encoding" in request.headers or not length.isdigit() or int(length) > MAX_BODY_BYTES:
+            return JSONResponse({"detail": "Request is too large."}, status_code=413)
         # Double-submit CSRF: every state-changing /api call must echo the CSRF cookie in a header.
         if request.method in UNSAFE_METHODS and request.url.path.startswith("/api/"):
             if not tokens_match(request.cookies.get(CSRF_COOKIE), request.headers.get(CSRF_HEADER)):

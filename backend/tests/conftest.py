@@ -1,5 +1,6 @@
 import base64
 import os
+from pathlib import Path
 
 # Test-only settings, set before anything reads them.
 os.environ["VAULT_MASTER_KEY"] = base64.b64encode(b"t" * 32).decode()
@@ -18,6 +19,8 @@ from sharebox.api.main import create_app  # noqa: E402
 from sharebox.core.security import CSRF_COOKIE, CSRF_HEADER  # noqa: E402
 from sharebox.db import Base, init_engine  # noqa: E402
 
+# A fixed price list, so tests don't change when real prices do.
+PRICES = Path(__file__).parent / "data" / "prices.json"
 TABLES = ", ".join(t.name for t in reversed(Base.metadata.sorted_tables))
 
 
@@ -123,7 +126,7 @@ async def gw(engine):
 
     mock_provider.reset()
     async with new_session() as db:
-        await pricing.upsert(db, pricing.parse_seed(json.loads(pricing.SEED_FILE.read_text(encoding="utf-8"))))
+        await pricing.upsert(db, pricing.parse_seed(json.loads(PRICES.read_text(encoding="utf-8"))))
     app = create_gateway(upstream_transport=StreamingASGITransport(mock_provider.app))
     # Streams arrive piece by piece, and closing one early is a client hanging up.
     async with httpx.AsyncClient(transport=StreamingASGITransport(app), base_url="http://gw", timeout=30) as c:

@@ -39,4 +39,5 @@ def hash_token(token: str) -> str:
 
 
 def tokens_match(a: str | None, b: str | None) -> bool:
-    return bool(a) and bool(b) and hmac.compare_digest(a, b)  # type: ignore[arg-type]
+    # Bytes, because compare_digest raises on non-ASCII strings.
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())  # type: ignore[union-attr]

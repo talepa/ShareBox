@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,9 @@ class Settings(BaseSettings):
 
     # SecretStr keeps the value out of repr() and logs.
     vault_master_key: SecretStr = Field(default=SecretStr(""))
+
+    # "production" turns on the startup checks in `check_production` and hides the API docs.
+    environment: Literal["development", "production"] = "development"
 
     cookie_secure: bool = False
     session_ttl_hours: int = 336
@@ -46,6 +50,28 @@ class Settings(BaseSettings):
     # but never below this; below it the request is refused.
     gateway_min_output: int = 512
     gateway_max_body_bytes: int = 32 * 1024 * 1024
+
+
+class UnsafeConfig(Exception):
+    """Raised at startup when production settings would be insecure."""
+
+
+def check_production(s: Settings) -> None:
+    """Refuse to start in production with development settings. Names settings, never values."""
+    if s.environment != "production":
+        return
+    problems = []
+    if not s.cookie_secure:
+        problems.append("COOKIE_SECURE must be true")
+    if not s.gateway_public_url.startswith("https://"):
+        problems.append("GATEWAY_PUBLIC_URL must start with https://")
+    for name in ("openai_base_url", "anthropic_base_url", "google_base_url"):
+        if not getattr(s, name).startswith("https://"):
+            problems.append(f"{name.upper()} must start with https:// (owner keys are sent there)")
+    if "sharebox:sharebox@" in s.database_url:
+        problems.append("DATABASE_URL uses the development password")
+    if problems:
+        raise UnsafeConfig("Not safe for production: " + "; ".join(problems) + ".")
 
 
 @lru_cache

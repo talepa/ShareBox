@@ -10,6 +10,7 @@ output of a stream that ends before the provider reports usage.
 
 import json
 import math
+from dataclasses import replace
 from collections.abc import AsyncIterator
 
 from sharebox.gateway.estimate import BYTES_PER_TOKEN
@@ -30,7 +31,7 @@ class StreamTracker:
         self.complete = False  # the provider reported final usage
         self.started = False  # Anthropic: message_start seen (input usage known)
         self.text_bytes = 0
-        self._anthropic: dict[str, int] = {}
+        self._anthropic: dict = {}
         self._final: dict | None = None
         self._buffer = b""
 
@@ -80,6 +81,8 @@ class StreamTracker:
                 v = usage.get(k)
                 if isinstance(v, int):
                     self._anthropic[k] = max(self._anthropic.get(k, 0), v)
+            if isinstance(usage.get("cache_creation"), dict):  # how long the cache writes are kept
+                self._anthropic["cache_creation"] = usage["cache_creation"]
 
     def _anthropic_event(self, obj: dict) -> None:
         t = obj.get("type")
@@ -127,10 +130,6 @@ class StreamTracker:
             return parse(self.kind, self._final), True
         if self.kind == "messages" and self.started:
             measured = math.ceil(self.text_bytes / BYTES_PER_TOKEN)
-            return Usage(
-                input_uncached=self._anthropic.get("input_tokens", 0),
-                cache_read=self._anthropic.get("cache_read_input_tokens", 0),
-                cache_write=self._anthropic.get("cache_creation_input_tokens", 0),
-                output=max(self._anthropic.get("output_tokens", 0), measured),
-            ), False
+            known = parse("messages", {"usage": self._anthropic})
+            return replace(known, output=max(known.output, measured)), False
         return None, False

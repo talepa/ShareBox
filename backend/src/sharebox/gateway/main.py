@@ -24,12 +24,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 
-from sharebox.config import get_settings
+from sharebox.config import check_production, get_settings
 from sharebox.core import vault
 from sharebox.core.guest_keys import GUEST_KEY_PREFIX
 from sharebox.core.security import hash_token
 from sharebox.db import get_engine, new_session
-from sharebox.gateway import budget, estimate
+from sharebox.gateway import bounds, budget, estimate
 from sharebox.gateway import usage as usage_mod
 from sharebox.gateway.stream import StreamTracker
 from sharebox.gateway.errors import (
@@ -163,13 +163,25 @@ def _usd(micro: int) -> str:
     return f"${micro / MICRO:,.2f}" if micro >= 10_000 else f"${micro / MICRO:,.4f}"
 
 
+async def _precheck(request: Request) -> None:
+    """Refuse strangers and ended grants before reading a body that can be tens of megabytes.
+    The grant is read again, fresh, once the body is in."""
+    async with new_session() as db:
+        g, _ = await _load_grant(db, _guest_key(request))
+        _check_active(g)
+
+
 async def _parse_body(request: Request) -> dict:
     limit = get_settings().gateway_max_body_bytes
-    if int(request.headers.get("content-length") or 0) > limit:
-        raise GatewayError(413, "Request is too large.", "request_too_large")
-    raw = await request.body()
-    if len(raw) > limit:
-        raise GatewayError(413, "Request is too large.", "request_too_large")
+    too_large = GatewayError(413, "Request is too large.", "request_too_large")
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > limit:
+        raise too_large
+    raw = bytearray()
+    async for chunk in request.stream():  # chunked bodies don't declare a size, so count as we go
+        raw += chunk
+        if len(raw) > limit:
+            raise too_large
     try:
         body = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
@@ -207,6 +219,7 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        check_production(get_settings())
         vault.check_configured()
         get_engine()
         task = asyncio.create_task(cleanup_loop())
@@ -234,6 +247,7 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
         return GatewayError(status, f"{name}: {sanitize_provider_error(content, secret)}", "provider_error", extra)
 
     async def finish(rid, *, grant_id, price: Price, model: str, endpoint: str, worst: int, started: float,
+                     long_cache: bool,
                      used: usage_mod.Usage | None, exact: bool, cost: int | None, status_label: str,
                      http_status: int | None) -> None:
         """Charge and record one request. `cost=None` means: work it out from `used`."""
@@ -241,8 +255,14 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
             if used is None:
                 cost = worst  # no usage known: charge the reservation
             else:
-                cost = cost_micro(price, input_uncached=used.input_uncached, cache_read=used.cache_read,
-                                  cache_write=used.cache_write, output=used.output)
+                # Where the provider doesn't say how cache writes were billed, assume the dearer way.
+                fresh, written, kept_long = used.input_uncached, used.cache_write, used.cache_write_long
+                if not used.writes_reported:
+                    fresh, written = 0, written + fresh
+                if kept_long is None:
+                    kept_long = written if long_cache else 0
+                cost = cost_micro(price, input_uncached=fresh, cache_read=used.cache_read, cache_write=written,
+                                  output=used.output, cache_write_long=kept_long)
                 if not exact:
                     cost = min(cost, worst)  # an estimate never exceeds the reservation
                 elif cost > worst:
@@ -264,6 +284,7 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
         task.add_done_callback(tasks.discard)
 
     async def run_metered(request: Request, ep: Endpoint) -> Response:
+        await _precheck(request)
         body = await _parse_body(request)
         key = _guest_key(request)
         async with new_session() as db:
@@ -281,16 +302,18 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
                 )
 
             # Worst case: estimated input + the full output cap (n answers each).
+            removed_tools = bounds.make_bounded(body)
             in_tok = estimate.input_tokens(body)
             cap = estimate.output_cap(body, kind)
             n = estimate.choices(body, kind)
+            long_cache = estimate.long_cache(body)
             requested = cap or settings.gateway_default_max_output
             out = requested
             remaining = g.budget_micro - g.spent_micro - g.reserved_micro
-            worst = worst_case_micro(price, input_tokens=in_tok, max_output=requested * n)
+            worst = worst_case_micro(price, input_tokens=in_tok, max_output=requested * n, long_cache=long_cache)
             if worst > remaining:
                 # Lower the output cap to what the remaining budget can pay for, if that's enough to be useful.
-                in_cost = worst_case_micro(price, input_tokens=in_tok, max_output=0)
+                in_cost = worst_case_micro(price, input_tokens=in_tok, max_output=0, long_cache=long_cache)
                 out_rate = price.for_input(in_tok).output_per_m
                 fit = (remaining - in_cost) * MICRO // (out_rate * n) if out_rate else requested
                 floor = max(settings.gateway_min_output, estimate.thinking_floor(body))
@@ -302,9 +325,8 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
                         "budget_insufficient",
                     )
                 out = min(requested, fit)
-                worst = worst_case_micro(price, input_tokens=in_tok, max_output=out * n)
-            if cap != out:
-                estimate.set_output_cap(body, kind, out)
+                worst = worst_case_micro(price, input_tokens=in_tok, max_output=out * n, long_cache=long_cache)
+            estimate.set_output_cap(body, kind, out)  # always: two different caps in one request become one
 
             # OpenAI-format streams report usage only when asked; ask, and hide the extra chunk
             # from a client that didn't ask for it.
@@ -335,10 +357,13 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
 
         url, headers = _upstream(kind, secret, request)
         started = time.monotonic()
-        meta = {"grant_id": grant_id, "price": price, "model": model, "endpoint": ep.name, "worst": worst, "started": started}
+        meta = {"grant_id": grant_id, "price": price, "model": model, "endpoint": ep.name, "worst": worst, "started": started,
+                "long_cache": long_cache}
         out_headers = {"cache-control": "no-store"}
         if cap != out:
             out_headers["x-sharebox-output-cap"] = str(out)
+        if removed_tools:
+            out_headers["x-sharebox-removed-tools"] = str(len(removed_tools))
         name = PROVIDER_NAMES[price.provider]
 
         # Until the response is handed over, any failure settles here.
@@ -436,6 +461,7 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
                                           "x-accel-buffering": "no"})
 
     async def count_tokens(request: Request) -> Response:
+        await _precheck(request)
         body = await _parse_body(request)
         async with new_session() as db:
             g, _ = await _load_grant(db, _guest_key(request))

@@ -126,7 +126,7 @@ export default function GrantTermsForm({ keys, submitLabel, withLabel, onSubmit,
 
       <label htmlFor="t-models">Allowed models (optional)</label>
       <input id="t-models" value={models} onChange={(e) => setModels(e.target.value)} placeholder="Leave empty to allow every model" spellCheck={false} />
-      <p className="hint">Comma-separated, e.g. claude-sonnet-4-5, gpt-5-mini. A name also covers its dated versions; end with * for a family (gpt-5*).</p>
+      <p className="hint">Comma-separated, e.g. claude-sonnet-5-6, gpt-6.2-sol. A name also covers its dated versions; end with * for a family (claude-sonnet*).</p>
 
       <label htmlFor="t-rate">Requests per minute</label>
       <input id="t-rate" type="number" min={1} max={600} value={rate} onChange={(e) => setRate(e.target.value)} />

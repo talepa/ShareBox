@@ -60,7 +60,7 @@ export default function ChatView({ grantId }: { grantId: string }) {
         const ids: string[] = body.data.map((m: { id: string }) => m.id);
         if (!cancelled) {
           setModels(ids);
-          setModel((m) => m || ids.find((i) => /sonnet|gpt-5$|gemini-2.5-flash$/.test(i)) || ids[0] || "");
+          setModel((m) => m || ids.filter((i) => /sonnet/.test(i)).pop() || ids.filter((i) => /-sol$|-flash$/.test(i)).pop() || ids[0] || "");
         }
       } catch (err) {
         if (!cancelled) setError(err instanceof ApiError || err instanceof Error ? err.message : "Chat isn't available.");

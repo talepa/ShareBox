@@ -22,6 +22,7 @@ from sharebox.api.schemas import (
     WebKeyOut,
 )
 from sharebox.config import get_settings
+from sharebox.core import ratelimit
 from sharebox.core.guest_keys import new_guest_key, new_invite_token
 from sharebox.core.security import hash_token
 from sharebox.grants import (
@@ -95,6 +96,7 @@ async def get_grant(grant_id: uuid.UUID, user: CurrentUser, db: DB) -> GrantOut:
 
 @router.post("/api/grants", response_model=InviteCreatedOut, status_code=status.HTTP_201_CREATED)
 async def create_invite(body: CreateGrantIn, user: CurrentUser, db: DB) -> InviteCreatedOut:
+    await ratelimit.check(db, (ratelimit.CREATE_INVITE, user.id))
     links = await owner_key_links(db, user, body.provider_key_ids)
     t = now()
     ends_at, duration = resolve_end(body, t)
@@ -133,7 +135,8 @@ async def _by_invite(db: DB, token: str, *, lock: bool) -> Grant:
 
 
 @router.get("/api/invites/{token}", response_model=InvitePreviewOut)
-async def preview_invite(token: str, _: CurrentUser, db: DB) -> InvitePreviewOut:
+async def preview_invite(token: str, user: CurrentUser, db: DB) -> InvitePreviewOut:
+    await ratelimit.check(db, (ratelimit.CLAIM_INVITE, user.id))
     g = await _by_invite(db, token, lock=False)
     return InvitePreviewOut(
         owner=person(g.owner),  # type: ignore[arg-type]
@@ -151,6 +154,7 @@ async def preview_invite(token: str, _: CurrentUser, db: DB) -> InvitePreviewOut
 
 @router.post("/api/invites/{token}/claim", response_model=GrantOut)
 async def claim_invite(token: str, user: CurrentUser, db: DB) -> GrantOut:
+    await ratelimit.check(db, (ratelimit.CLAIM_INVITE, user.id))
     g = await _by_invite(db, token, lock=True)
     if g.owner_id == user.id:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This is your own invite. Send the link to your guest.")
@@ -261,6 +265,7 @@ async def issue_guest_key(grant_id: uuid.UUID, user: CurrentUser, db: DB) -> Gue
 
     Only the guest can do this, so the owner never sees the guest key.
     """
+    await ratelimit.check(db, (ratelimit.GUEST_KEY, user.id))
     q = (
         select(Grant)
         .where(Grant.id == grant_id, Grant.guest_id == user.id)
@@ -292,6 +297,7 @@ async def issue_web_key(grant_id: uuid.UUID, user: CurrentUser, db: DB) -> WebKe
     """A short-lived key for the web chat. The browser keeps it in memory only and sends it to the
     same gateway, so chat goes through the same checks, budget and usage records as any tool.
     Only the guest can get one, and only while the grant is active."""
+    await ratelimit.check(db, (ratelimit.WEB_KEY, user.id))
     g = (
         await db.execute(
             select(Grant).where(Grant.id == grant_id, Grant.guest_id == user.id).execution_options(populate_existing=True)

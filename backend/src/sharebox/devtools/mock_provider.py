@@ -29,6 +29,7 @@ def reset() -> None:
         fill_output=False,   # True: use the whole output cap (worst case)
         cache_read=0,        # cached input tokens to report
         cache_write=0,
+        cache_write_1h=0,    # how many of those are kept for an hour (Anthropic)
         no_usage=False,      # leave usage out of the response
         delay=0.0,           # seconds to wait before answering
         # text deltas in a streamed answer, and seconds between them (env vars slow it down for demos)
@@ -78,7 +79,9 @@ def _anthropic_stream(body: dict, sizes: tuple[int, int]):
         yield _sse({"type": "message_start", "message": {
             "id": "msg_mock", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
             "usage": {"input_tokens": sizes[0], "output_tokens": 1, "cache_read_input_tokens": MOCK["cache_read"],
-                      "cache_creation_input_tokens": MOCK["cache_write"]}}}, "message_start")
+                      "cache_creation_input_tokens": MOCK["cache_write"],
+                      "cache_creation": {"ephemeral_5m_input_tokens": MOCK["cache_write"] - MOCK["cache_write_1h"],
+                                         "ephemeral_1h_input_tokens": MOCK["cache_write_1h"]}}}}, "message_start")
         yield _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, "content_block_start")
         async for e in _deltas(lambda t: _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}, "content_block_delta")):
             yield e
@@ -114,9 +117,14 @@ def _chat_stream(body: dict, sizes: tuple[int, int]):
 def _responses_stream(body: dict, sizes: tuple[int, int]):
     async def gen():
         yield _sse({"type": "response.created", "response": {"id": "resp_mock", "status": "in_progress"}}, "response.created")
-        async for e in _deltas(lambda t: _sse({"type": "response.output_text.delta", "delta": t}, "response.output_text.delta")):
+        item = {"id": "msg_mock", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+        at = {"item_id": "msg_mock", "output_index": 0, "content_index": 0}
+        yield _sse({"type": "response.output_item.added", "output_index": 0, "item": item}, "response.output_item.added")
+        async for e in _deltas(lambda t: _sse({"type": "response.output_text.delta", **at, "delta": t}, "response.output_text.delta")):
             yield e
-        done: dict = {"id": "resp_mock", "status": "completed", "model": body.get("model")}
+        item = {**item, "status": "completed", "content": [{"type": "output_text", "annotations": [], "text": "tok " * MOCK["stream_chunks"]}]}
+        yield _sse({"type": "response.output_item.done", "output_index": 0, "item": item}, "response.output_item.done")
+        done: dict = {"id": "resp_mock", "status": "completed", "model": body.get("model"), "output": [item]}
         if not MOCK["no_usage"]:
             done["usage"] = {"input_tokens": sizes[0], "output_tokens": sizes[1], "total_tokens": sum(sizes)}
         yield _sse({"type": "response.completed", "response": done}, "response.completed")
@@ -162,7 +170,9 @@ async def messages(request: Request):
         "id": "msg_mock", "type": "message", "role": "assistant", "model": body.get("model"),
         "content": [{"type": "text", "text": "Mock reply"}], "stop_reason": "end_turn",
         "usage": {"input_tokens": sizes[0], "output_tokens": sizes[1],
-                  "cache_read_input_tokens": MOCK["cache_read"], "cache_creation_input_tokens": MOCK["cache_write"]},
+                  "cache_read_input_tokens": MOCK["cache_read"], "cache_creation_input_tokens": MOCK["cache_write"],
+                  "cache_creation": {"ephemeral_5m_input_tokens": MOCK["cache_write"] - MOCK["cache_write_1h"],
+                                     "ephemeral_1h_input_tokens": MOCK["cache_write_1h"]}},
     }
     if MOCK["no_usage"]:
         data.pop("usage")

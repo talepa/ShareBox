@@ -66,7 +66,7 @@ export default function SetupGuide({ apiKey, providers }: { apiKey: string | nul
         <div role="tabpanel">
           {!providers.includes("openai") && <p className="notice"><b>This grant has no OpenAI models.</b> Codex talks to ShareBox in OpenAI&apos;s Responses format, which ShareBox serves for OpenAI models only.</p>}
           <p>Add a provider to <code>~/.codex/config.toml</code> (your user config, not a project one):</p>
-          <CodeBlock label="~/.codex/config.toml" code={`model = "gpt-5"\nmodel_provider = "sharebox"\n\n[model_providers.sharebox]\nname = "ShareBox"\nbase_url = "${v1}"\nenv_key = "SHAREBOX_API_KEY"\nwire_api = "responses"`} />
+          <CodeBlock label="~/.codex/config.toml" code={`model = "gpt-6.2-sol"\nmodel_provider = "sharebox"\n\n[model_providers.sharebox]\nname = "ShareBox"\nbase_url = "${v1}"\nenv_key = "SHAREBOX_API_KEY"\nwire_api = "responses"`} />
           <CodeBlock label="macOS / Linux" code={`export SHAREBOX_API_KEY=${key}\ncodex`} />
           <CodeBlock label="Windows PowerShell" code={`$env:SHAREBOX_API_KEY="${key}"\ncodex`} />
         </div>

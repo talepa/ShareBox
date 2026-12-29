@@ -24,7 +24,8 @@ _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 def init_engine(url: str | None = None) -> AsyncEngine:
     """Create (or replace) the global engine. Tests call this with the test DB URL."""
     global _engine, _sessionmaker
-    _engine = create_async_engine(url or get_settings().database_url, pool_pre_ping=True)
+    _engine = create_async_engine(url or get_settings().database_url, pool_pre_ping=True,
+                                  hide_parameters=True)  # keep values (hashes, emails) out of error logs
     _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine
 

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,12 @@ class Price:
     long_threshold: int | None = None
     long_input_per_m: int | None = None
     long_output_per_m: int | None = None
+    # Cache entries kept longer (Anthropic 1h, OpenAI 12h) cost more to write.
+    cache_write_long_per_m: int | None = None
+
+    @property
+    def write_long(self) -> int:
+        return self.cache_write_long_per_m or self.cache_write_per_m
 
     @classmethod
     def of(cls, row: ModelPrice) -> "Price":
@@ -61,6 +67,7 @@ class Price:
             row.long_threshold,
             row.long_input_per_m,
             row.long_output_per_m,
+            row.cache_write_long_per_m,
         )
 
     def for_input(self, input_total: int) -> "Price":
@@ -73,29 +80,33 @@ class Price:
         def scale(rate: int) -> int:
             return _ceil_div(rate * li, self.input_per_m) if self.input_per_m else rate
 
-        return Price(self.provider, self.model, li, lo, scale(self.cache_read_per_m), scale(self.cache_write_per_m))
+        return Price(self.provider, self.model, li, lo, scale(self.cache_read_per_m), scale(self.cache_write_per_m),
+                     cache_write_long_per_m=scale(self.write_long))
 
 
 def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def cost_micro(p: Price, *, input_uncached: int, cache_read: int, cache_write: int, output: int) -> int:
-    """Real cost of a finished request, rounded up to the next micro-dollar."""
+def cost_micro(p: Price, *, input_uncached: int, cache_read: int, cache_write: int, output: int,
+               cache_write_long: int = 0) -> int:
+    """Real cost of a finished request, rounded up to the next micro-dollar.
+    `cache_write_long` is the part of `cache_write` kept for the longer time."""
     p = p.for_input(input_uncached + cache_read + cache_write)
     total = (
         input_uncached * p.input_per_m
         + cache_read * p.cache_read_per_m
-        + cache_write * p.cache_write_per_m
+        + (cache_write - cache_write_long) * p.cache_write_per_m
+        + cache_write_long * p.write_long
         + output * p.output_per_m
     )
     return _ceil_div(total, MICRO)
 
 
-def worst_case_micro(p: Price, *, input_tokens: int, max_output: int) -> int:
+def worst_case_micro(p: Price, *, input_tokens: int, max_output: int, long_cache: bool = False) -> int:
     """Upper bound before the request runs: every input token at the dearest input rate."""
     p = p.for_input(input_tokens)
-    in_rate = max(p.input_per_m, p.cache_write_per_m)
+    in_rate = max(p.input_per_m, p.cache_write_per_m, p.write_long if long_cache else 0)
     return _ceil_div(input_tokens * in_rate + max_output * p.output_per_m, MICRO)
 
 
@@ -135,6 +146,7 @@ def parse_seed(data: dict) -> list[dict]:
                 "output_per_m": _usd_per_m(item["output"]),
                 "cache_read_per_m": _usd_per_m(item["cache_read"]) if "cache_read" in item else None,
                 "cache_write_per_m": _usd_per_m(item["cache_write"]) if "cache_write" in item else None,
+                "cache_write_long_per_m": _usd_per_m(item["cache_write_long"]) if "cache_write_long" in item else None,
                 "long_threshold": int(item["long_threshold"]) if "long_threshold" in item else None,
                 "long_input_per_m": _usd_per_m(item["long_input"]) if "long_input" in item else None,
                 "long_output_per_m": _usd_per_m(item["long_output"]) if "long_output" in item else None,
@@ -154,6 +166,13 @@ async def upsert(db: AsyncSession, rows: list[dict]) -> None:
     await db.commit()
 
 
+async def remove(db: AsyncSession, models: list[dict]) -> None:
+    """Drop models a price file lists as removed, so they are neither offered nor accepted."""
+    for m in models:
+        await db.execute(delete(ModelPrice).where(ModelPrice.provider == m["provider"], ModelPrice.model == m["model"]))
+    await db.commit()
+
+
 async def _main(argv: list[str]) -> int:
     from sharebox.db import get_session
 
@@ -161,8 +180,10 @@ async def _main(argv: list[str]) -> int:
     async for db in get_session():
         if cmd == "load":
             path = Path(argv[1]) if len(argv) > 1 else SEED_FILE
-            rows = parse_seed(json.loads(path.read_text(encoding="utf-8")))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rows = parse_seed(data)
             await upsert(db, rows)
+            await remove(db, data.get("removed", []))
             print(f"Loaded {len(rows)} prices from {path}")
         elif cmd == "list":
             for row in (await db.execute(select(ModelPrice).order_by(ModelPrice.provider, ModelPrice.model))).scalars():

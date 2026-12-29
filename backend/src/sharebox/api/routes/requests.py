@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from sharebox.api.deps import DB, CurrentUser
 from sharebox.api.schemas import GrantOut, GrantTerms, PersonOut, RequestIn, RequestOut
+from sharebox.core import ratelimit
 from sharebox.grants import audit, grant_out, now, owner_key_links, reload, resolve_end, usd_to_micro
 from sharebox.models import AccessRequest, AuditLog, Grant, User
 
@@ -16,8 +17,9 @@ router = APIRouter(tags=["requests"])
 
 
 @router.get("/api/users/{handle}", response_model=PersonOut)
-async def find_user(handle: str, _: CurrentUser, db: DB) -> User:
+async def find_user(handle: str, me: CurrentUser, db: DB) -> User:
     """Look up an owner by their public handle (for the request-access page)."""
+    await ratelimit.check(db, (ratelimit.FIND_USER, me.id))
     user = (
         await db.execute(select(User).where(User.handle == handle.strip().lower()))
     ).scalar_one_or_none()
@@ -28,6 +30,7 @@ async def find_user(handle: str, _: CurrentUser, db: DB) -> User:
 
 @router.post("/api/requests", response_model=RequestOut, status_code=status.HTTP_201_CREATED)
 async def create_request(body: RequestIn, user: CurrentUser, db: DB) -> AccessRequest:
+    await ratelimit.check(db, (ratelimit.ACCESS_REQUEST, user.id))
     owner = (
         await db.execute(select(User).where(User.handle == body.owner_handle.strip().lower()))
     ).scalar_one_or_none()
