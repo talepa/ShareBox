@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # Public URL of the gateway, shown to guests as their base URL (Milestone 3 serves it).
     gateway_public_url: str = "http://localhost:8001"
     invite_ttl_hours: int = 168
+    # Web chat keys live in the browser's memory; a reload simply gets a new one.
+    web_key_ttl_hours: int = 12
 
     # Gateway
     gateway_upstream_timeout_seconds: float = 600.0

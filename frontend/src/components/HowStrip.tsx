@@ -7,7 +7,7 @@ const FLOWS = {
   guest: [
     "Ask an owner, or open the invite link they sent you",
     "Get your ShareBox key — it's shown once",
-    "Paste it into Claude Code, Cursor, Codex or any OpenAI-compatible tool",
+    "Paste it into Claude Code, Cursor, Codex or another tool, or use the web chat",
   ],
 };
 

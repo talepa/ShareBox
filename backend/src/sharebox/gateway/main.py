@@ -17,6 +17,7 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 from fastapi import FastAPI, Request
@@ -115,6 +116,8 @@ async def _load_grant(db, key: str | None) -> tuple[Grant, GuestKey]:
     ).scalar_one_or_none()
     if gk is None:
         raise GatewayError(401, "Invalid ShareBox key. It may have been replaced or revoked.", "invalid_api_key")
+    if gk.expires_at is not None and gk.expires_at <= datetime.now(UTC):
+        raise GatewayError(401, "This ShareBox key has expired. Reload the chat to get a new one.", "expired_api_key")
     return await reload(db, gk.grant_id), gk
 
 
@@ -427,7 +430,10 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
 
         media = resp.headers.get("content-type", "text/event-stream")
         return StreamingResponse(relay(), status_code=resp.status_code, media_type=media,
-                                 headers={**out_headers, "cache-control": "no-cache", "x-accel-buffering": "no"})
+                                 # no-transform: proxies that compress (Next.js, many CDNs) would otherwise
+                                 # buffer the whole stream before passing it on.
+                                 headers={**out_headers, "cache-control": "no-cache, no-transform",
+                                          "x-accel-buffering": "no"})
 
     async def count_tokens(request: Request) -> Response:
         body = await _parse_body(request)

@@ -10,6 +10,7 @@ Tests steer it through MOCK and read what it received from CALLS.
 
 import asyncio
 import json
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -30,8 +31,9 @@ def reset() -> None:
         cache_write=0,
         no_usage=False,      # leave usage out of the response
         delay=0.0,           # seconds to wait before answering
-        stream_chunks=5,     # text deltas in a streamed answer
-        chunk_delay=0.0,     # seconds between streamed events
+        # text deltas in a streamed answer, and seconds between them (env vars slow it down for demos)
+        stream_chunks=int(os.environ.get("MOCK_STREAM_CHUNKS", "5")),
+        chunk_delay=float(os.environ.get("MOCK_CHUNK_DELAY", "0")),
         break_after=None,    # drop the connection after this many text deltas
     )
     CALLS.clear()

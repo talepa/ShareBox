@@ -185,6 +185,13 @@ class GuestKeyOut(BaseModel):
     openai_base_url: str
 
 
+class WebKeyOut(BaseModel):
+    """A short-lived key for the web chat, held in the browser's memory only."""
+
+    key: str
+    expires_at: datetime
+
+
 class ExtendIn(BaseModel):
     add_minutes: int | None = Field(default=None, ge=1, le=60 * 24 * 365)
     ends_at: AwareDatetime | None = None

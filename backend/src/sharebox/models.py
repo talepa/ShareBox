@@ -230,6 +230,10 @@ class GuestKey(Base):
     )
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     prefix: Mapped[str] = mapped_column(String(24))
+    # tool: the key the guest pastes into their tools (one at a time, no expiry).
+    # web: a short-lived key the web chat holds in memory only; several may exist.
+    kind: Mapped[str] = mapped_column(String(10), default="tool", server_default="tool")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

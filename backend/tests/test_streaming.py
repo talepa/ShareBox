@@ -40,6 +40,7 @@ async def test_anthropic_stream_is_relayed_and_settled_on_real_usage(gw):
         "model": SONNET, "max_tokens": 1000, "stream": True, "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/event-stream")
+    assert "no-transform" in r.headers["cache-control"]  # or compressing proxies buffer the stream
     types = [e["type"] for e in events(r.text)]
     assert types[0] == "message_start" and types[-1] == "message_stop"
     assert types.count("content_block_delta") == 5

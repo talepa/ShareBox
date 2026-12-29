@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import AppHeader from "@/components/AppHeader";
 import CopyField from "@/components/CopyField";
@@ -183,6 +184,7 @@ function GuestGrant({ g, now, onKeyIssued }: { g: Grant; now: number; onKeyIssue
 
       {!key && g.status !== "pending" && (
         <div className="row toggles">
+          {g.status === "active" && <Link href={`/chat/${g.id}`} className="btn sm solid">Open web chat</Link>}
           {usable && (
             <button className="link" aria-expanded={panel === "setup"} onClick={() => setPanel(panel === "setup" ? "none" : "setup")}>
               {panel === "setup" ? "Hide setup" : "How to connect your tool"}

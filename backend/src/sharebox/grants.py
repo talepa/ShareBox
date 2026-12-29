@@ -93,7 +93,7 @@ def grant_out(g: Grant, viewer: User) -> GrantOut:
     The guest sees which providers they can use, never which of the owner's keys serve them.
     """
     is_owner = g.owner_id == viewer.id
-    active_keys = [k for k in g.guest_keys if k.revoked_at is None]
+    active_keys = [k for k in g.guest_keys if k.revoked_at is None and k.kind == "tool"]
     return GrantOut(
         id=g.id,
         role="owner" if is_owner else "guest",

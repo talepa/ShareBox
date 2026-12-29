@@ -308,3 +308,28 @@ p code, li code, .hint code { background: var(--plane); padding: 1px 5px; }
 .alerts-panel li.new { border-left: 6px solid var(--y); padding-left: 8px; }
 .alerts-panel a { display: flex; flex-direction: column; gap: 2px; padding: 9px 0; text-decoration: none; font-size: 15px; }
 .code pre code { background: none; padding: 0; }
+
+/* ---- web chat (Milestone 6) ---- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.chatpage { max-width: 900px; }
+.chat-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px 32px; flex-wrap: wrap; }
+.chat-head h1 { margin-bottom: 6px; }
+.chat-model { min-width: 240px; }
+.chat-model label { margin-top: 0; font-size: 14px; }
+.chat-log { margin-top: 28px; border-top: 3px solid var(--ink); min-height: 200px; }
+.chat-empty { padding: 24px 0; }
+.msg { padding: 16px 0; border-bottom: 1px solid var(--rule); }
+.msg-who { font-size: 13px; font-weight: 650; color: var(--mute); margin-bottom: 4px; font-family: var(--mono); }
+.msg.user .msg-who { font-family: inherit; }
+.msg.assistant { border-left: 6px solid var(--y); padding-left: 14px; }
+.msg.err { border-left-color: var(--bad); }
+.msg.err .msg-body { color: var(--bad); font-weight: 600; }
+.msg-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-code { margin: 10px 0; padding: 10px 12px; background: var(--plane); overflow-x: auto; font-family: var(--mono); font-size: 14px; }
+.msg-code code { background: none; padding: 0; }
+.chat-input { position: sticky; bottom: 0; background: var(--bg); padding: 14px 0 18px; border-top: 2px solid var(--ink); margin-top: 8px; }
+.chat-input textarea { width: 100%; font: inherit; font-size: 16px; padding: 10px 12px; border: 2px solid var(--ink); border-radius: 0; background: var(--bg); color: var(--ink); resize: vertical; min-height: 80px; }
+.chat-input textarea:focus-visible { outline: 3px solid var(--y); outline-offset: 2px; }
+.chat-input .row { margin-top: 10px; gap: 10px 18px; }
+/* keep the newest message above the sticky message box when scrolled to the end */
+.chat-end { scroll-margin-bottom: 200px; }

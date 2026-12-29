@@ -99,8 +99,18 @@
 - **Tests:** 130 backend tests passing (5 new: usage visibility and aggregates with no content, alert generation for both sides, no duplicates, mark-read,
   re-arming on top-up and extend, revoke alert). Browser check of the owner's usage view, the guest's setup guide, the key reveal and the alerts menu.
 
+### Milestone 6 — Web chat (2026-12-29)
+- `/chat/<grant id>`: guests chat in the browser through the same gateway, so budget, rate limit, allowed models and
+  usage records all apply. The model picker comes from the gateway's `/v1/models`, so it lists allowed models only.
+- `POST /api/grants/{id}/web-key` issues a separate short-lived guest key (12 h, `WEB_KEY_TTL_HOURS`). The page keeps it
+  in memory only. It doesn't replace the guest's tool key, and revoking the grant revokes it too.
+- The conversation lives only in the page and is never stored.
+- The UI proxies `/gw/*` to the gateway (`GATEWAY_ORIGIN`, default `http://localhost:8001`).
+- Streams are sent with `Cache-Control: no-transform`; without it Next.js compression held back the whole reply.
+- Stop ends the reply on screen, but the full reply is charged (chat-format streams are read to the end for exact usage).
+
 ## Next
-- Milestone 6: web chat for guests through the same gateway, with a model picker limited to allowed models.
+- Milestone 7: hardening and deploy (security checklist, rate limits on sign-in and key creation, deploy guide).
 
 ## Known issues / notes
 - Windows Smart App Control on the dev machine blocks uv's venv launcher and new compiled wheels. Workarounds are in the README

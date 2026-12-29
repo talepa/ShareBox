@@ -19,6 +19,7 @@ from sharebox.api.schemas import (
     InviteCreatedOut,
     InvitePreviewOut,
     TopUpIn,
+    WebKeyOut,
 )
 from sharebox.config import get_settings
 from sharebox.core.guest_keys import new_guest_key, new_invite_token
@@ -275,12 +276,38 @@ async def issue_guest_key(grant_id: uuid.UUID, user: CurrentUser, db: DB) -> Gue
     t = now()
     replaced = 0
     for k in g.guest_keys:
-        if k.revoked_at is None:
+        if k.revoked_at is None and k.kind == "tool":  # web-chat keys are separate
             k.revoked_at = t
             replaced += 1
     key, key_hash, prefix = new_guest_key()
-    db.add(GuestKey(grant_id=g.id, key_hash=key_hash, prefix=prefix))
+    db.add(GuestKey(grant_id=g.id, key_hash=key_hash, prefix=prefix, kind="tool"))
     audit(db, user, "guest_key.issued", g, replaced=replaced)
     await db.commit()
     base = get_settings().gateway_public_url.rstrip("/")
     return GuestKeyOut(key=key, prefix=prefix, anthropic_base_url=base, openai_base_url=f"{base}/v1")
+
+
+@router.post("/api/grants/{grant_id}/web-key", response_model=WebKeyOut, status_code=status.HTTP_201_CREATED)
+async def issue_web_key(grant_id: uuid.UUID, user: CurrentUser, db: DB) -> WebKeyOut:
+    """A short-lived key for the web chat. The browser keeps it in memory only and sends it to the
+    same gateway, so chat goes through the same checks, budget and usage records as any tool.
+    Only the guest can get one, and only while the grant is active."""
+    g = (
+        await db.execute(
+            select(Grant).where(Grant.id == grant_id, Grant.guest_id == user.id).execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if g is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Grant not found.")
+    st = effective_status(g)
+    if st != "active":
+        raise HTTPException(status.HTTP_409_CONFLICT, f"This grant is {st}, so chat isn't available.")
+    t = now()
+    for k in g.guest_keys:  # tidy up web keys that have lapsed
+        if k.kind == "web" and k.revoked_at is None and k.expires_at and k.expires_at <= t:
+            k.revoked_at = t
+    key, key_hash, prefix = new_guest_key()
+    expires = t + timedelta(hours=get_settings().web_key_ttl_hours)
+    db.add(GuestKey(grant_id=g.id, key_hash=key_hash, prefix=prefix, kind="web", expires_at=expires))
+    await db.commit()
+    return WebKeyOut(key=key, expires_at=expires)
