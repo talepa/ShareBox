@@ -1,0 +1,96 @@
+# Production on one server. See docs/DEPLOY.md.
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+# Only Caddy is reachable from outside; the database, API, gateway and UI are not published.
+name: sharebox-prod
+
+x-backend: &backend
+  build: ./backend
+  image: sharebox-backend
+  restart: unless-stopped
+  environment: &backend-env
+    ENVIRONMENT: production
+    COOKIE_SECURE: "true"
+    DATABASE_URL: postgresql+asyncpg://sharebox:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/sharebox
+    VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?set VAULT_MASTER_KEY}
+    GATEWAY_PUBLIC_URL: https://${GATEWAY_DOMAIN:?set GATEWAY_DOMAIN}
+    # Trust the caller's address from Caddy. Safe because only Caddy can reach these containers,
+    # and Caddy replaces any X-Forwarded-For sent from outside.
+    FORWARDED_ALLOW_IPS: "*"
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sharebox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: sharebox
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sharebox"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: alembic upgrade head
+    depends_on:
+      db: { condition: service_healthy }
+
+  # --no-access-log: invite tokens are part of the URL, so request lines must not be logged.
+  api:
+    <<: *backend
+    command: uvicorn sharebox.api.main:app --host 0.0.0.0 --port 8000 --no-access-log --no-server-header
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck: &health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  gateway:
+    <<: *backend
+    command: uvicorn sharebox.gateway.main:app --host 0.0.0.0 --port 8001 --no-access-log --no-server-header
+    # Lets running streams finish and be charged when the gateway is updated.
+    stop_grace_period: 60s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/health', timeout=3)"]
+
+  web:
+    build: ./frontend
+    image: sharebox-web
+    restart: unless-stopped
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?set APP_DOMAIN}
+      GATEWAY_DOMAIN: ${GATEWAY_DOMAIN}
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [api, gateway, web]
+    logging: *logging
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

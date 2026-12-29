@@ -1,0 +1,33 @@
+# HTTPS in front of everything. Certificates are obtained and renewed automatically.
+# Access logs are off (Caddy's default) and should stay off: invite links carry a token.
+
+(common) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
+
+{$APP_DOMAIN} {
+	import common
+	handle /api/* {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy api:8000
+	}
+	# Web chat: same site as the page, straight to the gateway.
+	handle_path /gw/* {
+		reverse_proxy gateway:8001
+	}
+	handle {
+		encode zstd gzip
+		reverse_proxy web:3000
+	}
+}
+
+# What guests' tools call.
+{$GATEWAY_DOMAIN} {
+	import common
+	reverse_proxy gateway:8001
+}
