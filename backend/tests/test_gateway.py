@@ -204,14 +204,6 @@ async def test_count_tokens_is_free_but_checked(gw):
     assert r.status_code == 403
 
 
-async def test_streaming_is_refused_for_now(gw):
-    g = await make_grant()
-    r = await gw.post("/v1/messages", json=msg(stream=True), headers=anth(g["key"]))
-    assert r.status_code == 400
-    assert r.json()["error"]["type"] == "invalid_request_error"
-    assert CALLS == []
-
-
 # ---------- reserve -> settle ----------
 
 async def test_real_cost_is_charged_and_reservation_released(gw):

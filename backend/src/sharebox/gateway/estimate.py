@@ -37,7 +37,8 @@ DEFAULT_FIELD = {
 def _walk(node, total: list[float]) -> None:
     if isinstance(node, dict):
         total[0] += 4  # structure overhead per object (role markers, separators)
-        if node.get("type") in _IMAGE_TYPES:
+        kind = node.get("type")  # may be anything, e.g. a JSON-schema property named "type"
+        if isinstance(kind, str) and kind in _IMAGE_TYPES:
             total[0] += IMAGE_TOKENS
             return
         for key, value in node.items():

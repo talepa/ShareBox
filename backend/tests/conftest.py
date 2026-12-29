@@ -118,16 +118,30 @@ async def gw(engine):
     from sharebox import pricing
     from sharebox.db import new_session
     from sharebox.devtools import mock_provider
+    from sharebox.devtools.asgi_stream import StreamingASGITransport
     from sharebox.gateway.main import create_app as create_gateway
 
     mock_provider.reset()
     async with new_session() as db:
         await pricing.upsert(db, pricing.parse_seed(json.loads(pricing.SEED_FILE.read_text(encoding="utf-8"))))
-    app = create_gateway(upstream_transport=httpx.ASGITransport(app=mock_provider.app))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as c:
+    app = create_gateway(upstream_transport=StreamingASGITransport(mock_provider.app))
+    # Streams arrive piece by piece, and closing one early is a client hanging up.
+    async with httpx.AsyncClient(transport=StreamingASGITransport(app), base_url="http://gw", timeout=30) as c:
         c.gateway_app = app  # type: ignore[attr-defined]
         yield c
+    await settled(app)
     await app.state.http.aclose()
+
+
+async def settled(app) -> None:
+    """Wait for stream readers still settling after their client left."""
+    import asyncio
+
+    for _ in range(200):
+        if not app.state.tasks:
+            return
+        await asyncio.gather(*list(app.state.tasks), return_exceptions=True)
+    raise AssertionError("stream readers never finished")
 
 
 OWNER_SECRETS = {"anthropic": "sk-ant-api03-" + "o" * 40, "openai": "sk-proj-" + "o" * 40, "google": "AIza" + "o" * 40}

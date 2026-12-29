@@ -12,7 +12,7 @@ import asyncio
 import json
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 # Test controls. reset() restores the defaults.
 MOCK: dict = {}
@@ -30,12 +30,96 @@ def reset() -> None:
         cache_write=0,
         no_usage=False,      # leave usage out of the response
         delay=0.0,           # seconds to wait before answering
+        stream_chunks=5,     # text deltas in a streamed answer
+        chunk_delay=0.0,     # seconds between streamed events
+        break_after=None,    # drop the connection after this many text deltas
     )
     CALLS.clear()
+    STREAM["deltas_sent"] = 0
+    STREAM["finished"] = False
+
+
+STREAM: dict = {"deltas_sent": 0, "finished": False}
 
 
 reset()
 app = FastAPI(title="Mock provider")
+
+
+def _sse(data: dict | str, event: str | None = None) -> bytes:
+    payload = data if isinstance(data, str) else json.dumps(data)
+    return ((f"event: {event}\n" if event else "") + f"data: {payload}\n\n").encode()
+
+
+async def _deltas(make_event):
+    """Yield the text deltas, pausing and (optionally) breaking the connection as MOCK says."""
+    for i in range(MOCK["stream_chunks"]):
+        if MOCK["break_after"] is not None and i >= MOCK["break_after"]:
+            raise RuntimeError("mock connection dropped")
+        if MOCK["chunk_delay"]:
+            await asyncio.sleep(MOCK["chunk_delay"])
+        STREAM["deltas_sent"] += 1
+        yield make_event("tok ")
+
+
+def _stream(gen) -> StreamingResponse:
+    async def wrapped():
+        async for chunk in gen:
+            yield chunk
+        STREAM["finished"] = True
+
+    return StreamingResponse(wrapped(), media_type="text/event-stream")
+
+
+def _anthropic_stream(body: dict, sizes: tuple[int, int]):
+    async def gen():
+        yield _sse({"type": "message_start", "message": {
+            "id": "msg_mock", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
+            "usage": {"input_tokens": sizes[0], "output_tokens": 1, "cache_read_input_tokens": MOCK["cache_read"],
+                      "cache_creation_input_tokens": MOCK["cache_write"]}}}, "message_start")
+        yield _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, "content_block_start")
+        async for e in _deltas(lambda t: _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}, "content_block_delta")):
+            yield e
+        yield _sse({"type": "content_block_stop", "index": 0}, "content_block_stop")
+        delta: dict = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+        if not MOCK["no_usage"]:
+            delta["usage"] = {"output_tokens": sizes[1]}
+        yield _sse(delta, "message_delta")
+        yield _sse({"type": "message_stop"}, "message_stop")
+
+    return _stream(gen())
+
+
+def _chat_stream(body: dict, sizes: tuple[int, int]):
+    def chunk(delta: dict, finish=None) -> dict:
+        return {"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": body.get("model"),
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    async def gen():
+        yield _sse(chunk({"role": "assistant", "content": ""}))
+        async for e in _deltas(lambda t: _sse(chunk({"content": t}))):
+            yield e
+        yield _sse(chunk({}, "stop"))
+        if (body.get("stream_options") or {}).get("include_usage") and not MOCK["no_usage"]:
+            yield _sse({"id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": 0, "model": body.get("model"),
+                        "choices": [], "usage": {"prompt_tokens": sizes[0], "completion_tokens": sizes[1],
+                                                  "total_tokens": sum(sizes)}})
+        yield _sse("[DONE]")
+
+    return _stream(gen())
+
+
+def _responses_stream(body: dict, sizes: tuple[int, int]):
+    async def gen():
+        yield _sse({"type": "response.created", "response": {"id": "resp_mock", "status": "in_progress"}}, "response.created")
+        async for e in _deltas(lambda t: _sse({"type": "response.output_text.delta", "delta": t}, "response.output_text.delta")):
+            yield e
+        done: dict = {"id": "resp_mock", "status": "completed", "model": body.get("model")}
+        if not MOCK["no_usage"]:
+            done["usage"] = {"input_tokens": sizes[0], "output_tokens": sizes[1], "total_tokens": sum(sizes)}
+        yield _sse({"type": "response.completed", "response": done}, "response.completed")
+
+    return _stream(gen())
 
 
 def _key(request: Request) -> str:
@@ -70,6 +154,8 @@ async def messages(request: Request):
     body, sizes, err = await _common(request, ["max_tokens"])
     if err:
         return err
+    if body.get("stream"):
+        return _anthropic_stream(body, sizes)
     data = {
         "id": "msg_mock", "type": "message", "role": "assistant", "model": body.get("model"),
         "content": [{"type": "text", "text": "Mock reply"}], "stop_reason": "end_turn",
@@ -91,6 +177,8 @@ async def _chat(request: Request):
     body, sizes, err = await _common(request, ["max_completion_tokens", "max_tokens"])
     if err:
         return err
+    if body.get("stream"):
+        return _chat_stream(body, sizes)
     n = body.get("n") or 1
     data = {
         "id": "chatcmpl-mock", "object": "chat.completion", "created": 0, "model": body.get("model"),
@@ -113,6 +201,8 @@ async def responses(request: Request):
     body, sizes, err = await _common(request, ["max_output_tokens"])
     if err:
         return err
+    if body.get("stream"):
+        return _responses_stream(body, sizes)
     data = {
         "id": "resp_mock", "object": "response", "status": "completed", "model": body.get("model"),
         "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Mock reply"}]}],

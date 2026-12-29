@@ -66,8 +66,27 @@
   3 (expired with budget left), 4 (disallowed model: 403 and absent from `/v1/models`), and 7 and 10 (no key, prompt or answer anywhere in the database).
   A live smoke through the running App API, gateway and mock provider passed (8 checks); the gateway log holds no keys or content.
 
+### Milestone 4 — Streaming (2026-12-28)
+- **SSE relay** for `/v1/messages`, `/v1/chat/completions` (OpenAI, Anthropic- and Gemini-compatible) and `/v1/responses`. Events are passed on
+  byte for byte as they arrive; a separate reader task reads the provider and watches the events for usage. Content is only measured, never kept.
+- **OpenAI-format usage:** the gateway adds `stream_options.include_usage` so the provider reports usage at the end, and drops that extra chunk
+  if the client didn't ask for it.
+- **Settlement:**
+  - Normal end: the provider's real usage. The response ends only once it is settled.
+  - Client hangs up, Anthropic format: the provider stream is stopped at once; charged input from `message_start` plus output measured from the text so far.
+  - Client hangs up, OpenAI format (usage only comes at the end): the gateway reads the rest of the stream (bounded by the output cap and timeout) to charge the real usage.
+  - Stream breaks: Anthropic charges usage so far as above; OpenAI format, with no usage, charges the reservation.
+  - Ends without usage: charges the reservation. Provider refuses before streaming: a normal error, nothing charged.
+  - An estimate is never above the reservation, and nothing stays reserved in any case (the cleanup job remains the backstop for crashes).
+- **Errors:** any unexpected error now comes back as a 500 in the client's format.
+- **Bug found with real Claude Code and fixed:** tool schemas with a property named `type` crashed the size estimate. `?beta=true` is now forwarded to Anthropic.
+- **Tests:** 125 backend tests passing (13 new), including acceptance test 8 (cancelled stream billed for usage so far, reservation released) and 20 parallel streams on $1.
+  Streaming tests use a transport that delivers chunks as they arrive and simulates hang-ups (`sharebox.devtools.asgi_stream`).
+- **Real clients:** Claude Code (`claude -p`, isolated config, `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` = guest key) completed a streamed request
+  through the gateway (to the mock provider). Raw socket checks of both formats and a mid-stream hang-up passed.
+
 ## Next
-- Milestone 4: streaming (SSE) for both formats, with correct settlement on normal end, cancel and error.
+- Milestone 5: dashboards. Owner: keys, grants, live usage per guest, revoke, alerts at 80% and expiry. Guest: remaining budget and time, setup steps per tool.
 
 ## Known issues / notes
 - Windows Smart App Control on the dev machine blocks uv's venv launcher and new compiled wheels. Workarounds are in the README
@@ -81,4 +100,6 @@
 - **Prices need checking.** The starting price list is from memory of public pricing and has no Claude 5 / newest models yet; models without a price are refused.
 - Budget edge cases: if a provider bills more than the worst-case estimate (very unusual text, or server-side tools such as Anthropic web search,
   which are billed per use), the real cost is still charged, so `spent` can pass the budget by that amount. A warning is logged when it happens.
-- Requests with `stream: true` are refused with a clear 400 until Milestone 4. Claude Code, Codex and Cursor stream by default, so end-to-end use with them needs Milestone 4.
+- Not yet tried with real Codex CLI or Cursor (Codex isn't installed here; Cursor needs a public URL, Milestone 7). Their OpenAI-format streams are covered by tests and raw-socket checks.
+- Claude Code was tested against the mock provider, not a real Anthropic key. A paid check with a real key is worth doing before launch.
+- A revoke during a long stream lets that stream finish (its cost is already reserved); the next request fails.

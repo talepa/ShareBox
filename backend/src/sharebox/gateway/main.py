@@ -5,6 +5,7 @@ Run: python -m uvicorn sharebox.gateway.main:app --port 8001
 Every request: authenticate the guest key -> check the grant (read fresh, no cache) -> check the
 model and provider -> rate limit -> reserve the worst-case cost -> forward with the owner's key
 -> charge the real cost and release the rest -> write a usage record (numbers only).
+Streams (SSE) are relayed event by event and settled when they end, are cancelled, or break.
 
 Nothing here logs or stores request/response bodies, owner keys or guest keys.
 """
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy import select
 
 from sharebox.config import get_settings
@@ -29,6 +30,7 @@ from sharebox.core.security import hash_token
 from sharebox.db import get_engine, new_session
 from sharebox.gateway import budget, estimate
 from sharebox.gateway import usage as usage_mod
+from sharebox.gateway.stream import StreamTracker
 from sharebox.gateway.errors import (
     ANTHROPIC,
     OPENAI,
@@ -83,7 +85,9 @@ def _upstream(kind: str, secret: str, request: Request) -> tuple[str, dict[str, 
         if beta := request.headers.get("anthropic-beta"):
             headers["anthropic-beta"] = beta
         path = "/v1/messages" if kind == "messages" else "/v1/messages/count_tokens"
-        return f"{s.anthropic_base_url}{path}", headers
+        # Anthropic's SDK (and Claude Code) send ?beta=true for beta features; keep only that.
+        query = "?beta=true" if request.query_params.get("beta") == "true" else ""
+        return f"{s.anthropic_base_url}{path}{query}", headers
     bearer = {**json_ct, "authorization": f"Bearer {secret}"}
     if kind == "chat:openai":
         return f"{s.openai_base_url}/v1/chat/completions", bearer
@@ -207,10 +211,54 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        if tasks:  # let streams that are still settling finish (anything left is caught by cleanup)
+            await asyncio.wait(tasks, timeout=10)
         await http.aclose()
 
     app = FastAPI(title="ShareBox gateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.http = http
+    # Stream readers that may outlive their response (to settle after a client hangs up).
+    tasks: set[asyncio.Task] = set()
+    app.state.tasks = tasks
+
+    def provider_error(resp_status: int, content: bytes, resp_headers, secret: str, provider: str) -> GatewayError:
+        """A provider refusal, in our words. Providers don't bill failed requests."""
+        name = PROVIDER_NAMES[provider]
+        if resp_status in (401, 403):
+            return GatewayError(502, f"{name} rejected the owner's API key. Ask the owner to check it.", "provider_auth_failed")
+        extra = {"retry-after": resp_headers["retry-after"]} if "retry-after" in resp_headers else {}
+        status = resp_status if 400 <= resp_status < 600 else 502
+        return GatewayError(status, f"{name}: {sanitize_provider_error(content, secret)}", "provider_error", extra)
+
+    async def finish(rid, *, grant_id, price: Price, model: str, endpoint: str, worst: int, started: float,
+                     used: usage_mod.Usage | None, exact: bool, cost: int | None, status_label: str,
+                     http_status: int | None) -> None:
+        """Charge and record one request. `cost=None` means: work it out from `used`."""
+        if cost is None:
+            if used is None:
+                cost = worst  # no usage known: charge the reservation
+            else:
+                cost = cost_micro(price, input_uncached=used.input_uncached, cache_read=used.cache_read,
+                                  cache_write=used.cache_write, output=used.output)
+                if not exact:
+                    cost = min(cost, worst)  # an estimate never exceeds the reservation
+                elif cost > worst:
+                    log.warning("request cost above its reservation grant=%s model=%s", grant_id, model)
+        record = {
+            "grant_id": grant_id, "provider": price.provider, "model": model, "endpoint": endpoint,
+            "input_tokens": used.input_total if used else 0, "output_tokens": used.output if used else 0,
+            "cache_read_tokens": used.cache_read if used else 0, "cache_write_tokens": used.cache_write if used else 0,
+            "estimate_micro": worst, "status": status_label, "http_status": http_status,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+        async with new_session() as db:
+            await budget.settle(db, rid, cost, record)
+        log.info("request grant=%s model=%s status=%s http=%s cost_micro=%d latency_ms=%d",
+                 grant_id, model, status_label, http_status, cost, record["latency_ms"])
+
+    def track(task: asyncio.Task) -> None:
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def run_metered(request: Request, ep: Endpoint) -> Response:
         body = await _parse_body(request)
@@ -218,11 +266,7 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
         async with new_session() as db:
             g, _ = await _load_grant(db, key)
             _check_active(g)
-            if body.get("stream"):
-                raise GatewayError(
-                    400, "Streaming isn't available on ShareBox yet. Send the request with stream=false.",
-                    "streaming_unsupported",
-                )
+            streaming = body.get("stream") is True
             model = _model_of(body)
             price, pkey = await _resolve(db, g, ep, model)
             kind = _kind(ep, price.provider)
@@ -259,6 +303,15 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
             if cap != out:
                 estimate.set_output_cap(body, kind, out)
 
+            # OpenAI-format streams report usage only when asked; ask, and hide the extra chunk
+            # from a client that didn't ask for it.
+            drop_usage_chunk = False
+            if streaming and kind.startswith("chat:"):
+                opts = body.get("stream_options") if isinstance(body.get("stream_options"), dict) else {}
+                if not opts.get("include_usage"):
+                    body["stream_options"] = {**opts, "include_usage": True}
+                    drop_usage_chunk = True
+
             # Decrypt before reserving, so a vault problem never leaves money held.
             try:
                 secret = vault.decrypt(pkey.encrypted_key, pkey.id)
@@ -279,63 +332,102 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
 
         url, headers = _upstream(kind, secret, request)
         started = time.monotonic()
-        cost, status_label, http_status, used = worst, "upstream_failed", None, None
+        meta = {"grant_id": grant_id, "price": price, "model": model, "endpoint": ep.name, "worst": worst, "started": started}
+        out_headers = {"cache-control": "no-store"}
+        if cap != out:
+            out_headers["x-sharebox-output-cap"] = str(out)
+        name = PROVIDER_NAMES[price.provider]
+
+        # Until the response is handed over, any failure settles here.
+        outcome: dict = {"used": None, "exact": False, "cost": worst, "status_label": "upstream_failed", "http_status": None}
+        handed_off = False
         try:
             try:
-                resp = await http.post(url, content=json.dumps(body).encode(), headers=headers)
+                req = http.build_request("POST", url, content=json.dumps(body).encode(), headers=headers)
+                resp = await http.send(req, stream=streaming)
             except httpx.ConnectError:
-                cost = 0  # never reached the provider, so nothing was billed
-                raise GatewayError(502, f"Couldn't reach {PROVIDER_NAMES[price.provider]}. Try again.", "upstream_unreachable") from None
+                outcome["cost"] = 0  # never reached the provider, so nothing was billed
+                raise GatewayError(502, f"Couldn't reach {name}. Try again.", "upstream_unreachable") from None
             except httpx.TimeoutException:
-                raise GatewayError(504, f"{PROVIDER_NAMES[price.provider]} took too long to answer.", "upstream_timeout") from None
+                raise GatewayError(504, f"{name} took too long to answer.", "upstream_timeout") from None
             except httpx.HTTPError:
-                raise GatewayError(502, f"The connection to {PROVIDER_NAMES[price.provider]} failed.", "upstream_failed") from None
-            http_status = resp.status_code
+                raise GatewayError(502, f"The connection to {name} failed.", "upstream_failed") from None
+            outcome["http_status"] = resp.status_code
 
-            if resp.is_success:
+            if not resp.is_success:
+                content = await resp.aread() if streaming else resp.content
+                await resp.aclose()
+                outcome.update(cost=0, status_label="provider_error")
+                raise provider_error(resp.status_code, content, resp.headers, secret, price.provider)
+
+            if not streaming:
                 try:
                     data = resp.json()
                 except ValueError:
                     data = None
                 used = usage_mod.parse(kind, data)
-                cost = cost_micro(
-                    price, input_uncached=used.input_uncached, cache_read=used.cache_read,
-                    cache_write=used.cache_write, output=used.output,
-                ) if used else worst
-                if cost > worst:
-                    log.warning("request cost above its reservation grant=%s model=%s", grant_id, model)
-                status_label = "ok"
-                out_headers = {"cache-control": "no-store"}
-                if cap != out:
-                    out_headers["x-sharebox-output-cap"] = str(out)
+                outcome.update(used=used, exact=used is not None, cost=None, status_label="ok")
                 return Response(resp.content, status_code=resp.status_code, media_type="application/json", headers=out_headers)
 
-            # Provider said no. Providers don't bill failed requests.
-            cost, status_label = 0, "provider_error"
-            message = sanitize_provider_error(resp.content, secret)
-            name = PROVIDER_NAMES[price.provider]
-            if resp.status_code in (401, 403):
-                raise GatewayError(502, f"{name} rejected the owner's API key. Ask the owner to check it.", "provider_auth_failed")
-            extra = {"retry-after": resp.headers["retry-after"]} if "retry-after" in resp.headers else {}
-            status = resp.status_code if 400 <= resp.status_code < 600 else 502
-            raise GatewayError(status, f"{name}: {message}", "provider_error", extra)
+            handed_off = True
+            return stream_response(resp, kind, drop_usage_chunk, rid, meta, out_headers)
         finally:
-            record = {
-                "grant_id": grant_id, "provider": price.provider, "model": model, "endpoint": ep.name,
-                "input_tokens": used.input_total if used else 0, "output_tokens": used.output if used else 0,
-                "cache_read_tokens": used.cache_read if used else 0, "cache_write_tokens": used.cache_write if used else 0,
-                "estimate_micro": worst, "status": status_label, "http_status": http_status,
-                "latency_ms": int((time.monotonic() - started) * 1000),
-            }
-            await asyncio.shield(_settle(rid, cost, record))
-            log.info(
-                "request grant=%s model=%s status=%s http=%s cost_micro=%d latency_ms=%d",
-                grant_id, model, status_label, http_status, cost, record["latency_ms"],
-            )
+            if not handed_off:
+                await asyncio.shield(finish(rid, **meta, **outcome))
 
-    async def _settle(rid, cost: int, record: dict) -> None:
-        async with new_session() as db:
-            await budget.settle(db, rid, cost, record)
+    def stream_response(resp: httpx.Response, kind: str, drop_usage_chunk: bool, rid, meta: dict,
+                        out_headers: dict) -> StreamingResponse:
+        """Relay the provider's events as they arrive and settle when the stream is over.
+
+        A separate task reads the provider, so if the client hangs up the reading can carry on:
+        OpenAI-format streams are read to the end to get the provider's real usage; Anthropic
+        streams stop at once (usage so far is known from the events already seen).
+        """
+        tracker = StreamTracker(kind, drop_usage_chunk)
+        queue: asyncio.Queue = asyncio.Queue()
+        client_gone = asyncio.Event()
+
+        async def pump() -> None:
+            status_label = "ok"
+            try:
+                async with contextlib.aclosing(tracker.feed(resp.aiter_bytes())) as events:
+                    async for event in events:
+                        if client_gone.is_set():
+                            if kind == "messages":
+                                break
+                            continue  # keep reading for the usage at the end
+                        await queue.put(event)
+                if client_gone.is_set():
+                    status_label = "cancelled"
+                elif not tracker.complete:
+                    status_label = "incomplete"
+            except httpx.HTTPError:
+                status_label = "cancelled" if client_gone.is_set() else "stream_error"
+            except asyncio.CancelledError:  # gateway shutting down
+                status_label = "stream_error"
+                raise
+            finally:
+                await queue.put(None)
+                await resp.aclose()
+                used, exact = tracker.usage()
+                await finish(rid, **meta, used=used, exact=exact, cost=None, status_label=status_label,
+                             http_status=resp.status_code)
+
+        reader = asyncio.create_task(pump())
+        track(reader)
+
+        async def relay():
+            try:
+                while (event := await queue.get()) is not None:
+                    yield event
+                await asyncio.shield(reader)  # end the response only once it's settled
+            finally:
+                if not reader.done():
+                    client_gone.set()
+
+        media = resp.headers.get("content-type", "text/event-stream")
+        return StreamingResponse(relay(), status_code=resp.status_code, media_type=media,
+                                 headers={**out_headers, "cache-control": "no-cache", "x-accel-buffering": "no"})
 
     async def count_tokens(request: Request) -> Response:
         body = await _parse_body(request)
@@ -368,6 +460,9 @@ def create_app(upstream_transport: httpx.AsyncBaseTransport | None = None) -> Fa
                 return await handler(request, ep) if handler is run_metered else await handler(request)
             except GatewayError as err:
                 return error_response(ep.fmt, err)
+            except Exception:
+                log.exception("unexpected gateway error on %s", ep.name)  # traceback only, no bodies or keys
+                return error_response(ep.fmt, GatewayError(500, "ShareBox hit an internal error. Try again.", "internal_error"))
 
         return route
 

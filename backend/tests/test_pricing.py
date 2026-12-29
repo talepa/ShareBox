@@ -38,6 +38,12 @@ def test_estimate_overcounts_text_and_caps_images():
     assert estimate.input_tokens(with_image) < 3000
 
 
+def test_estimate_handles_tool_schemas_with_a_property_named_type():
+    # Found with Claude Code: tool input schemas have properties literally called "type".
+    tools = [{"name": "t", "input_schema": {"type": "object", "properties": {"type": {"type": "string", "enum": ["a"]}}}}]
+    assert estimate.input_tokens({"tools": tools, "messages": []}) > 0
+
+
 def test_output_cap_helpers():
     body = {"max_tokens": 100}
     assert estimate.output_cap(body, "chat:openai") == 100
